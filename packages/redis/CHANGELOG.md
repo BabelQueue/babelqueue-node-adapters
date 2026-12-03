@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-03
+
 ### Added
 - `ioredis` 6 support: the peer range is now `^5.0.0 || ^6.0.0`. The test suite (including the live-Redis
   `redis_layout` conformance run) passes on both majors. ioredis 6 requires Node 20+; on Node 18 keep using
