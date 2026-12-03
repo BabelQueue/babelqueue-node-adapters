@@ -23,6 +23,9 @@ Two layouts are available ([ADR-0033](https://babelqueue.com/docs/spec/1.x/broke
 npm install @babelqueue/redis ioredis
 ```
 
+Supported `ioredis` majors: `^5.0.0 || ^6.0.0`. **ioredis 6 requires Node 20+; on Node 18 use ioredis 5**
+(`npm install @babelqueue/redis ioredis@5`). This package itself still supports Node >= 18.
+
 `ioredis` is an optional peer — you provide the client; an `ioredis` instance satisfies the
 adapter structurally. Consuming also needs `evalBuffer` (Lua eval returning raw `Buffer`s, so a
 non-UTF-8 body can be detected as poison); without it `reserve()` throws. A non-`ioredis` client

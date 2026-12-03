@@ -201,7 +201,7 @@ live("zset: release changes only attempts and schedules floor(now)+ceil(delay)",
   await queue.release(reserved.reservation!, 1.5);
 
   const keys = zsetKeys(name);
-  const delayed = await client.zrange(keys.delayed, 0, -1, "WITHSCORES");
+  const delayed = await client.zrange(keys.delayed, "0", "-1", "WITHSCORES");
   assert.equal(delayed.length, 2);
   assert.equal(Number(delayed[1]), 1002, "floor(1000.7) + ceil(1.5)");
   const released = JSON.parse(delayed[0]!) as Record<string, unknown>;
@@ -224,7 +224,7 @@ live("zset: release keeps integers above 2^53 in unknown keys exact", async (cli
   assert.equal(reserved.raw, original);
   await queue.release(reserved.reservation!, 0);
 
-  const delayed = await client.zrange(zsetKeys(name).delayed, 0, -1);
+  const delayed = await client.zrange(zsetKeys(name).delayed, "0", "-1");
   assert.equal(delayed.length, 1);
   assert.ok(delayed[0]!.includes('"x_huge":9007199254740993'), "not rounded by a JSON round trip");
   assert.ok(delayed[0]!.includes('"x_neg":-9007199254740993'));
@@ -340,7 +340,7 @@ live("legacy: retryAfter null stores +inf, acks cleanly and leaves nothing behin
   await queue.push(body(0));
 
   const reserved = await queue.reserve();
-  const deadlines = await client.zrange(`${name}:processing:deadlines`, 0, -1, "WITHSCORES");
+  const deadlines = await client.zrange(`${name}:processing:deadlines`, "0", "-1", "WITHSCORES");
   assert.equal(deadlines.length, 2);
   assert.equal(deadlines[1], "inf");
 

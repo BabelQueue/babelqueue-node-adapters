@@ -26,6 +26,15 @@ jobs:
 
       - run: npm ci
 
+      # ioredis 6 needs Node >= 20; @babelqueue/redis still supports ioredis ^5 on Node 18. The lockfile
+      # pins ioredis 6, so the Node 18 job swaps it for ioredis 5 (not saved) before build/typecheck/test.
+      - name: Use ioredis 5 on Node 18
+        if: ${{ matrix.node == '18' }}
+        run: |
+          npm install --no-save ioredis@5 -w @babelqueue/redis
+          # Fail loudly if the swap did not take effect, so an "ioredis 5" leg can never silently run ioredis 6.
+          node -e 'const v = require(require.resolve("ioredis/package.json", { paths: ["packages/redis"] })).version; console.log("ioredis " + v); if (!v.startsWith("5.")) process.exit(1)'
+
       - name: Build
         run: npm run build
 
@@ -92,12 +101,18 @@ jobs:
           done
 
   redis:
-    name: Redis live (redis_layout + Lua integration)
+    # Both supported ioredis majors run against live Redis. The lockfile pins ioredis 6 (the plain job name
+    # is unchanged, so an existing required-check name keeps matching); the ioredis 5 job swaps it in.
+    name: Redis live (redis_layout + Lua integration)${{ matrix.ioredis == '5' && ' - ioredis 5' || '' }}
     # Required check: the live Redis tests (conformance `redis_layout`, the Lua scripts, kill-9 /
     # late-ack recovery) must run for real here. BQ_REQUIRE_REDIS turns an unreachable Redis into a
     # failure instead of the local-dev skip, so this job can never go green by skipping.
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ioredis: [ "6", "5" ]
     services:
       redis:
         image: redis:7
@@ -123,14 +138,26 @@ jobs:
 
       - run: npm ci
 
+      - name: Use ioredis 5
+        if: ${{ matrix.ioredis == '5' }}
+        run: |
+          npm install --no-save ioredis@5 -w @babelqueue/redis
+          # Fail loudly if the swap did not take effect, so an "ioredis 5" leg can never silently run ioredis 6.
+          node -e 'const v = require(require.resolve("ioredis/package.json", { paths: ["packages/redis"] })).version; console.log("ioredis " + v); if (!v.startsWith("5.")) process.exit(1)'
+
       - name: Build
         run: npm run build
+
+      - name: Typecheck (@babelqueue/redis against ioredis ${{ matrix.ioredis }})
+        run: npm run typecheck -w @babelqueue/redis
 
       - name: Redis tests (live Redis, no skips)
         run: npm run test -w @babelqueue/redis
 
       # The bullmq adapter creates the `Queue` of a `deadLetterQueue: true | "<name>"` itself; that path needs Redis.
+      # It brings its own ioredis, so it is independent of the matrix and runs once.
       - name: BullMQ tests (live Redis for the deadLetterQueue Queue creation)
+        if: ${{ matrix.ioredis == '6' }}
         run: npm run test -w @babelqueue/bullmq
 
       - name: Assert no conformance failures

@@ -184,7 +184,7 @@ function toScore(score: number | string): number {
 }
 
 async function zrange(client: Redis, key: string): Promise<Array<{ member: string; score: number }>> {
-  const flat = await client.zrange(key, 0, -1, "WITHSCORES");
+  const flat = await client.zrange(key, "0", "-1", "WITHSCORES");
   const out: Array<{ member: string; score: number }> = [];
   for (let i = 0; i < flat.length; i += 2) out.push({ member: flat[i]!, score: toScore(flat[i + 1]!) });
   return out;
