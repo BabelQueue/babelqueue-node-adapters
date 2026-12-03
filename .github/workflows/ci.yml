@@ -27,11 +27,17 @@ jobs:
       - run: npm ci
 
       # ioredis 6 needs Node >= 20; @babelqueue/redis still supports ioredis ^5 on Node 18. The lockfile
-      # pins ioredis 6, so the Node 18 job swaps it for ioredis 5 (not saved) before build/typecheck/test.
+      # pins ioredis 6, so the Node 18 job swaps it for ioredis 5 (job-local, never committed) before build/typecheck/test.
       - name: Use ioredis 5 on Node 18
         if: ${{ matrix.node == '18' }}
         run: |
-          npm install --no-save ioredis@5 -w @babelqueue/redis
+          # `npm install [--no-save] ioredis@5` keeps the lockfile's ioredis 6 on npm 10 ("up to date"), and so does
+          # `npm install` after only editing package.json: npm 10 trusts the nested lockfile entry. So the job-local
+          # working copy gets the devDependency range moved to ^5 AND the nested lock entries of this workspace
+          # dropped, then the tree is re-resolved (the rest of the lockfile is still honoured). Nothing is committed.
+          npm pkg set devDependencies.ioredis='^5.0.0' -w @babelqueue/redis
+          node -e 'const fs = require("fs"); const l = JSON.parse(fs.readFileSync("package-lock.json", "utf8")); for (const k of Object.keys(l.packages)) if (k.startsWith("packages/redis/node_modules/")) delete l.packages[k]; fs.writeFileSync("package-lock.json", JSON.stringify(l, null, 2) + "\n")'
+          npm install
           # Fail loudly if the swap did not take effect, so an "ioredis 5" leg can never silently run ioredis 6.
           node -e 'const v = require(require.resolve("ioredis/package.json", { paths: ["packages/redis"] })).version; console.log("ioredis " + v); if (!v.startsWith("5.")) process.exit(1)'
 
@@ -141,7 +147,13 @@ jobs:
       - name: Use ioredis 5
         if: ${{ matrix.ioredis == '5' }}
         run: |
-          npm install --no-save ioredis@5 -w @babelqueue/redis
+          # `npm install [--no-save] ioredis@5` keeps the lockfile's ioredis 6 on npm 10 ("up to date"), and so does
+          # `npm install` after only editing package.json: npm 10 trusts the nested lockfile entry. So the job-local
+          # working copy gets the devDependency range moved to ^5 AND the nested lock entries of this workspace
+          # dropped, then the tree is re-resolved (the rest of the lockfile is still honoured). Nothing is committed.
+          npm pkg set devDependencies.ioredis='^5.0.0' -w @babelqueue/redis
+          node -e 'const fs = require("fs"); const l = JSON.parse(fs.readFileSync("package-lock.json", "utf8")); for (const k of Object.keys(l.packages)) if (k.startsWith("packages/redis/node_modules/")) delete l.packages[k]; fs.writeFileSync("package-lock.json", JSON.stringify(l, null, 2) + "\n")'
+          npm install
           # Fail loudly if the swap did not take effect, so an "ioredis 5" leg can never silently run ioredis 6.
           node -e 'const v = require(require.resolve("ioredis/package.json", { paths: ["packages/redis"] })).version; console.log("ioredis " + v); if (!v.startsWith("5.")) process.exit(1)'
 
