@@ -332,7 +332,8 @@ export interface SqsConsumerOptions extends RetryBackoffOptions {
    * ({@link UnknownUrnStrategy}). Omitted keeps the original behaviour (`onUnknownUrn` → delete,
    * otherwise report and leave for visibility-timeout redelivery, i.e. `fail`). `release` uses
    * `ChangeMessageVisibility` with {@link unknownUrnReleaseDelay}; `dead_letter` sends the annotated
-   * envelope to {@link deadLetterQueueUrl} then deletes, degrading to `delete` when no DLQ is set.
+   * envelope to {@link deadLetterQueueUrl} then deletes; with no DLQ it never writes and deletes the message as a
+   * logged terminal drop (one warning through {@link onWarn}, `reason=dead_letter_disabled`, ADR-0044).
    *
    * The version gate and the poison route read **only this explicitly configured strategy** (ADR-0037): an
    * `onUnknownUrn` hook, and the `delete` it implies when no strategy is set, never apply to them.
@@ -370,6 +371,14 @@ export interface SqsConsumerOptions extends RetryBackoffOptions {
    * promise rejected, by the observer is logged (`console.warn`) and never changes the settle outcome.
    */
   deadLetterObserver?: DeadLetterObserver;
+  /**
+   * Receives the terminal-drop warning (ADR-0044): `reason=dead_letter_disabled meta_id=... trace_id=... queue=...
+   * attempts=...` (default `console.warn`). Written when the consumer itself deletes a message it did not handle and
+   * keeps nowhere: the `dead_letter` unknown-URN strategy with no {@link deadLetterQueueUrl}. Not written for an
+   * explicit `delete`, for the paths SQS owns (visibility expiry, `RedrivePolicy`: a `fail` unknown URN, an exhausted
+   * handler, a poison or version-gated body with no DLQ) or when a DLQ is set.
+   */
+  onWarn?: (message: string) => void;
   /**
    * Called for a non-conformant envelope, an unmapped URN (no `onUnknownUrn`), a throwing handler,
    * a throwing `onUnknownUrn` under an `unknownUrn` strategy, a failed release / dead-letter send, or
@@ -431,12 +440,15 @@ function notifyDeadLetter(observer: DeadLetterObserver | undefined, event: DeadL
  * follows the `unknownUrn` strategy (`fail` | `delete` | `release` | `dead_letter`).
  */
 export class SqsConsumer {
+  private readonly warn: (message: string) => void;
+
   constructor(
     private readonly client: SqsApi,
     private readonly queueUrl: string,
     private readonly handlers: BabelHandlers,
     private readonly options: SqsConsumerOptions = {},
   ) {
+    this.warn = options.onWarn ?? ((message) => console.warn(message));
     const strategy = options.unknownUrn;
     if (strategy !== undefined && !(Object.values(UnknownUrnStrategy) as string[]).includes(strategy)) {
       throw new BabelQueueError(`Unknown unknownUrn strategy "${strategy}".`);
@@ -667,7 +679,11 @@ export class SqsConsumer {
   /** Send the annotated envelope to the opt-in DLQ; a no-op (→ plain delete) when none is set. */
   private async deadLetter(envelope: Envelope, reason: string): Promise<void> {
     const dlq = this.options.deadLetterQueueUrl;
-    if (!dlq) return;
+    if (!dlq) {
+      // The caller deletes right after: with no DLQ the `dead_letter` strategy is a logged terminal drop (ADR-0044).
+      this.warnTerminalDrop(envelope);
+      return;
+    }
     const source = envelope.meta?.queue ?? queueNameFromUrl(this.queueUrl);
     const annotated = annotate(envelope, reason, source, {
       attempts: envelope.attempts ?? 0,
@@ -688,6 +704,26 @@ export class SqsConsumer {
       deadLetterQueue: queueNameFromUrl(dlq),
       reason,
     });
+  }
+
+  /**
+   * The terminal-drop warning (ADR-0044 decision 2): exactly one record through `onWarn`, as `key=value` pairs.
+   * `reason` is always `dead_letter_disabled` on SQS (the other drops are native); `attempts` is the delivered
+   * count, left out when it is not a number.
+   */
+  private warnTerminalDrop(envelope: Envelope): void {
+    const fields = [
+      "reason=dead_letter_disabled",
+      `meta_id=${typeof envelope.meta?.id === "string" ? envelope.meta.id : ""}`,
+      `trace_id=${typeof envelope.trace_id === "string" ? envelope.trace_id : ""}`,
+      `queue=${queueNameFromUrl(this.queueUrl)}`,
+    ];
+    if (typeof envelope.attempts === "number") fields.push(`attempts=${envelope.attempts}`);
+    try {
+      this.warn(`BabelQueue: terminal drop, no dead-letter queue is configured: ${fields.join(" ")}`);
+    } catch {
+      // a failing warning sink must never reach the settle path (a throw here would skip or unwind the settlement)
+    }
   }
 
   /** Delete a message whose processing already succeeded; a broker failure becomes an SqsDeleteError. */

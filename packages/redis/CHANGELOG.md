@@ -7,6 +7,25 @@ this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 The envelope wire format is versioned separately by `meta.schema_version`
 (currently **1**) — see the contract at [babelqueue.com](https://babelqueue.com).
 
+## [1.9.0] - 2026-12-05
+
+### Changed
+- **A terminal drop with the DLQ off is no longer silent (ADR-0044).** With `deadLetterQueue: null`, an exhausted
+  message (a handler that kept failing up to `maxTries`), an unknown URN under `unknownUrn: "fail"` that reached
+  `maxTries`, and `unknownUrn: "dead_letter"` were acknowledged and dropped without a trace. Each now writes exactly one
+  warning through `onWarn` (default `console.warn`), e.g. `BabelQueue: terminal drop, the dead-letter queue is off:
+  reason=exhausted meta_id=... trace_id=... queue=orders attempts=3`: `reason` is `exhausted`, `unknown_urn` or
+  `dead_letter_disabled` (the `dead_letter` strategy, which never writes while the DLQ is off); `attempts` is the counted
+  attempts and is left out when unknown. The drop itself is unchanged (acknowledged, nothing written, the
+  `deadLetterObserver` is not called); an explicit `unknownUrn: "delete"`, `"release"`, a retry below `maxTries` and a
+  poison body (always dead-lettered) do not warn. `TerminalDropReason` is exported. No wire or envelope change
+  (`schema_version` stays 1).
+- Vendored conformance bumped to 1.13.0; the runner implements the new `terminal` op and `expect.logged` and passes
+  `redis_layout.dlq_disabled` (zset) and `legacy_dlq_disabled` (legacy), six cases against a live Redis. Until the
+  conformance 1.13.0 release is tagged, CI's `fetch.sh --check` for this package cannot download its asset.
+- A throwing `onWarn` never reaches the settle path: the warning is written inside a guard, so the delivery is still
+  acked / committed / accepted / deleted.
+
 ## [1.8.0] - 2026-12-05
 
 ### Changed

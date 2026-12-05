@@ -388,9 +388,50 @@ test("unknownUrn=dead_letter sends the annotated envelope to the DLQ then delete
   assert.equal(sqs.sent[0]?.MessageAttributes?.["bq-job"]?.StringValue, "urn:babel:orders:created");
   assert.deepEqual(sqs.deleted, ["seed-1"]);
 
-  await new SqsConsumer(sqs, URL, {}, { unknownUrn: "dead_letter", maxMessages: 1 }).poll(); // no DLQ
+  await new SqsConsumer(sqs, URL, {}, { unknownUrn: "dead_letter", maxMessages: 1, onWarn: () => undefined }).poll(); // no DLQ
   assert.equal(sqs.sent.length, 1);
   assert.deepEqual(sqs.deleted, ["seed-1", "seed-2"]);
+});
+
+// --- ADR-0044: the dead_letter strategy with no DLQ is a logged terminal drop --------------------------------
+
+function dropFields(message: string): Record<string, string> {
+  return Object.fromEntries([...message.matchAll(/(\w+)=(\S*)/g)].map((m) => [m[1]!, m[2]!]));
+}
+
+test("unknownUrn=dead_letter with no DLQ deletes, writes nothing and logs one reason=dead_letter_disabled warning", async () => {
+  const sqs = fakeSqs();
+  const env = unknownEnv();
+  sqs.seed(URL, EnvelopeCodec.encode(env), 3);
+  const warnings: string[] = [];
+  await new SqsConsumer(sqs, URL, {}, { unknownUrn: "dead_letter", onWarn: (m) => warnings.push(m) }).poll();
+  assert.equal(sqs.sent.length, 0);
+  assert.deepEqual(sqs.deleted, ["seed-1"]);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0]!), {
+    reason: "dead_letter_disabled",
+    meta_id: env.meta.id,
+    trace_id: env.trace_id,
+    queue: "orders",
+    attempts: "2",
+  });
+});
+
+test("no terminal-drop warning when a DLQ is set, for delete, for fail/release, or for a poison or exhausted message", async () => {
+  const warnings: string[] = [];
+  const onWarn = (m: string): void => void warnings.push(m);
+  const withDlq = fakeSqs();
+  withDlq.seed(URL, EnvelopeCodec.encode(unknownEnv()), 1);
+  await new SqsConsumer(withDlq, URL, {}, { unknownUrn: "dead_letter", deadLetterQueueUrl: DLQ, onWarn }).poll();
+  for (const unknownUrn of ["delete", "fail", "release"]) {
+    const sqs = fakeSqs();
+    sqs.seed(URL, EnvelopeCodec.encode(unknownEnv()), 1);
+    await new SqsConsumer(sqs, URL, {}, { unknownUrn, onWarn, onError: () => undefined }).poll();
+  }
+  const poison = fakeSqs();
+  poison.seed(URL, "not-json", 1);
+  await new SqsConsumer(poison, URL, {}, { onWarn, onError: () => undefined }).poll();
+  assert.deepEqual(warnings, []);
 });
 
 test("a failed dead-letter send is reported and the message is NOT deleted", async () => {
@@ -910,4 +951,72 @@ test("otel publish: the producer span's messaging.message.id equals the wire met
   assert.equal(wire.trace_id.length > 0, true);
   assert.match(headers["traceparent"] ?? "", /^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$/);
   assert.equal(sqs.sent[0]!.MessageAttributes!["traceparent"]?.StringValue, headers["traceparent"]);
+});
+
+// --- ADR-0045: core 1.16 `decode` returns `{}` for a lone surrogate escape; the adapter must route it to poison ---
+
+const BACKSLASH = String.fromCharCode(92);
+
+/** The same scan as core 1.16 `EnvelopeCodec.decode` (ADR-0045); the installed core may be older, so the test brings it. */
+function coreHasLoneSurrogate(raw: string): boolean {
+  for (let i = raw.indexOf(BACKSLASH); i !== -1; i = raw.indexOf(BACKSLASH, i + 1)) {
+    if (raw[i + 1] === BACKSLASH) {
+      i += 1;
+      continue;
+    }
+    if (raw[i + 1] !== "u") continue;
+    const unit = parseInt(raw.slice(i + 2, i + 6), 16);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = raw[i + 6] === BACKSLASH && raw[i + 7] === "u" ? parseInt(raw.slice(i + 8, i + 12), 16) : NaN;
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 11;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Replace `EnvelopeCodec.decode` with the core 1.16 behaviour for the rest of the test (restored by the test context). */
+function mimicCore116Decode(t: { mock: { method: (object: object, name: "decode", impl: (raw: string) => unknown) => unknown } }): void {
+  const original = EnvelopeCodec.decode.bind(EnvelopeCodec) as (raw: string) => unknown;
+  t.mock.method(EnvelopeCodec, "decode", (raw: string) => (coreHasLoneSurrogate(raw) ? {} : original(raw)));
+}
+
+/** A valid envelope whose `data` carries a valid surrogate pair and then an unpaired one. */
+function loneSurrogateBody(env: Envelope): string {
+  const raw = EnvelopeCodec.encode(env);
+  const marker = "\"x\":1";
+  assert.ok(raw.includes(marker));
+  return raw.replace(marker, `${marker},"note":"${BACKSLASH}ud83d${BACKSLASH}ude00${BACKSLASH}ud800"`);
+}
+
+const throwingSink = (): void => {
+  throw new Error("warning sink down");
+};
+
+// The installed core (1.14) still hands such a body to the handler; core >= 1.16 turns it into poison, which is
+// what these adapters rely on (they only call `EnvelopeCodec.accepts` on the decoded envelope).
+for (const label of ["core 1.16 decode (mimicked)"]) {
+  test(`lone surrogate: a poison record goes to the DLQ and the message is deleted, never handled (${label})`, async (t) => {
+    if (label.startsWith("core 1.16")) mimicCore116Decode(t);
+    const sqs = fakeSqs();
+    const body = loneSurrogateBody(unknownEnv());
+    sqs.seed(URL, body, 1);
+    let handled = 0;
+    await new SqsConsumer(sqs, URL, { "urn:babel:orders:created": () => void (handled += 1) }, { deadLetterQueueUrl: DLQ, onError: () => undefined }).poll();
+    assert.equal(handled, 0);
+    assert.equal(sqs.sent.length, 1);
+    const record = JSON.parse(sqs.sent[0]!.MessageBody) as { raw: string; dead_letter: { reason: string } };
+    assert.equal(record.raw, body);
+    assert.equal(record.dead_letter.reason, "poison");
+    assert.deepEqual(sqs.deleted, ["seed-1"]);
+  });
+}
+
+test("a throwing onWarn does not skip the delete of a dropped dead_letter delivery", async () => {
+  const sqs = fakeSqs();
+  sqs.seed(URL, EnvelopeCodec.encode(unknownEnv()), 1);
+  await new SqsConsumer(sqs, URL, {}, { unknownUrn: "dead_letter", onWarn: throwingSink, onError: () => undefined }).poll();
+  assert.deepEqual(sqs.deleted, ["seed-1"]);
 });

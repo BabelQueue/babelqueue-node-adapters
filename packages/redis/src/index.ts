@@ -343,12 +343,13 @@ export interface RedisQueueOptions {
    * queue's layout (ADR-0043): legacy the bare list `<queue>.dlq`; zset the ready list `<keyPrefix><queue>.dlq`
    * (default `queues:<queue>.dlq`) plus one token on `<keyPrefix><queue>.dlq:notify` per record. A string is a **raw
    * Redis key**, used as given in both layouts (no prefix, no `:notify` token). `null` disables the dead-letter of an
-   * **exhausted** message and of an **unknown URN** only (they are dropped; `on_unknown_urn: dead_letter` degrades to
-   * `delete`). A **poison** body is still dead-lettered as the ADR-0035 record in every configuration
+   * **exhausted** message and of an **unknown URN** only: the consumer acknowledges and drops them (a terminal drop,
+   * ADR-0044) and writes one warning through `onWarn` carrying `reason` (`exhausted`, `unknown_urn`, or
+   * `dead_letter_disabled` for `on_unknown_urn: dead_letter`), `meta_id`, `trace_id`, `queue` and `attempts`. A **poison** body is still dead-lettered as the ADR-0035 record in every configuration
    * (broker-bindings §1.1, ADR-0037 decision 5): to the configured key, and with `null` to the default DLQ above.
    */
   deadLetterQueue?: string | null;
-  /** Receives the "reservation expired" warning (default `console.warn`). */
+  /** Receives the "reservation expired" and the terminal-drop warnings (default `console.warn`). */
   onWarn?: (message: string) => void;
 }
 
@@ -940,7 +941,7 @@ export interface RedisConsumerOptions extends RedisQueueOptions {
    * 1 s, migrating between slices. `0` or less means one non-blocking attempt.
    */
   blockTimeout?: number;
-  /** Attempts before terminal dead-lettering (default 3). */
+  /** Attempts before terminal dead-lettering, or, with the DLQ off, the logged terminal drop (default 3). */
   maxTries?: number;
   /** Strategy for a URN with no handler (default `fail`). */
   unknownUrn?: string;
@@ -955,6 +956,9 @@ export interface RedisConsumerOptions extends RedisQueueOptions {
    */
   deadLetterObserver?: DeadLetterObserver;
 }
+
+/** Why a message was dropped with the DLQ off (ADR-0044 decision 2). */
+export type TerminalDropReason = "exhausted" | "unknown_urn" | "dead_letter_disabled";
 
 /** Call the dead-letter observer without letting it affect settlement: a throw or a rejection is logged, not propagated. */
 function notifyDeadLetter(
@@ -1119,7 +1123,7 @@ export class RedisConsumer {
         await this.transport.ack(reservation);
         return;
       case UnknownUrnStrategy.DEAD_LETTER:
-        await this.deadLetter(envelope, reservation, "unknown_urn");
+        await this.deadLetter(envelope, reservation, "unknown_urn", undefined, undefined, "dead_letter_disabled");
         return;
       case UnknownUrnStrategy.RELEASE:
         await this.requeue(envelope, reservation);
@@ -1143,12 +1147,14 @@ export class RedisConsumer {
       await this.requeue(envelope, reservation);
     } else {
       // An unknown URN dead-letters with its own reason, like Go and Python.
+      const unknown = error instanceof UnknownUrnError;
       await this.deadLetter(
         envelope,
         reservation,
-        error instanceof UnknownUrnError ? "unknown_urn" : "failed",
+        unknown ? "unknown_urn" : "failed",
         error,
         counted,
+        unknown ? "unknown_urn" : "exhausted",
       );
     }
   }
@@ -1169,13 +1175,17 @@ export class RedisConsumer {
    * delivered attempts plus one for the current delivery, written to both `dead_letter.attempts` and the
    * record's top-level `attempts`, like Go and Python. A direct dead-letter that makes no retry decision
    * (`unknownUrn: dead_letter`) omits it and records the delivered value, which is informational.
+   *
+   * `dropReason` is the ADR-0044 reason of the warning written when the DLQ is off (`deadLetterQueue: null`) and the
+   * message is acknowledged and dropped instead of written.
    */
   private async deadLetter(
     envelope: Envelope,
     reservation: Reservation,
     reason: string,
-    error?: unknown,
-    counted?: number,
+    error: unknown,
+    counted: number | undefined,
+    dropReason: TerminalDropReason,
   ): Promise<void> {
     const attempts = counted ?? envelope.attempts ?? 0;
     const annotated = annotate({ ...envelope, attempts }, reason, envelope.meta?.queue ?? this.queue, {
@@ -1183,15 +1193,37 @@ export class RedisConsumer {
       error: error instanceof Error ? error.message : null,
       exception: error instanceof Error ? error.name : null,
     });
-    // `deadLetterQueue: null` makes the transport acknowledge and drop: nothing was written, so nothing is reported.
+    // `deadLetterQueue: null` makes the transport acknowledge and drop: nothing was written, so nothing is reported
+    // to the dead-letter observer, but the terminal drop is never silent (ADR-0044): one warning.
     const target = this.transport.deadLetterKey;
     const written = await this.transport.deadLetter(reservation, redisValue(annotated));
-    if (target !== null && written) {
+    if (target === null) {
+      if (written) this.warnTerminalDrop(dropReason, envelope, attempts);
+    } else if (written) {
       notifyDeadLetter(
         this.options.deadLetterObserver,
         { queue: envelope.meta?.queue ?? this.queue, deadLetterQueue: target, reason },
         this.warn,
       );
+    }
+  }
+
+  /**
+   * The terminal-drop warning (ADR-0044 decision 2): exactly one record through `onWarn`, text form
+   * `key=value` pairs; `attempts` is left out when unknown.
+   */
+  private warnTerminalDrop(reason: TerminalDropReason, envelope: Envelope, attempts: number | undefined): void {
+    const fields = [
+      `reason=${reason}`,
+      `meta_id=${envelope.meta?.id ?? ""}`,
+      `trace_id=${envelope.trace_id ?? ""}`,
+      `queue=${this.queue}`,
+    ];
+    if (attempts !== undefined) fields.push(`attempts=${attempts}`);
+    try {
+      this.warn(`BabelQueue: terminal drop, the dead-letter queue is off: ${fields.join(" ")}`);
+    } catch {
+      // a failing warning sink must never reach the settle path (a throw here would skip or unwind the settlement)
     }
   }
 

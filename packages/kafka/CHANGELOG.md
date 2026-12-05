@@ -9,6 +9,34 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-05
+
+### Changed
+- **An unknown URN under `fail` no longer stalls the partition (ADR-0044).** The consumer used to throw without
+  committing, so the record was redelivered without end. Deliveries are now counted per topic/partition/offset in the
+  process (on top of the `bq-attempts` the record carries): it is redelivered, as before, until `maxTries` (default 3)
+  is reached; then it is dead-lettered to `<topic>.dlq` with `reason: "unknown_urn"` or, with no DLQ topic, committed and
+  dropped (below), and the offset is committed. The counter resets on restart (a record cannot loop within one
+  process); a record with `bq-attempts` already at `maxTries - 1` is therefore settled on its first delivery here.
+  `onError` still receives the `UnknownUrnError` on every delivery.
+- **A lone surrogate escape is poison (ADR-0045).** The consumer decides poison with its own `envelope-shape.ts`
+  scanner, which did not know the rule, so a body with an unpaired `\uXXXX` surrogate escape in any string (a member
+  name included) was handed to the handler (and, with `@babelqueue/core` >= 1.16, as an envelope stripped of its data).
+  It is now dead-lettered as an ADR-0035 wrapper record (`reason: poison`) or, with no DLQ topic, committed and dropped with
+  the `dead_letter_disabled` warning, whichever core version is installed. Valid pairs, `\\ud800` (an escaped backslash)
+  and `\ud7ff` / `\ue000` are unaffected.
+- **A terminal drop with no DLQ topic is no longer silent (ADR-0044).** With no `<topic>.dlq` configured
+  (`retryTopics.dlqTopic` null, or no `retryTopics`) the consumer committed and dropped an exhausted handler failure, the
+  `dead_letter` unknown-URN strategy, a poison record and a version-gated record without a trace. Each now writes exactly
+  one warning through the new `onWarn` option (default `console.warn`): `BabelQueue: terminal drop, no dead-letter topic
+  is configured: reason=exhausted meta_id=... trace_id=... queue=orders attempts=3`, with `reason` `exhausted`,
+  `unknown_urn` or `dead_letter_disabled` (the `dead_letter` strategy, a poison or a version-gated record, which never
+  write while the DLQ is off); `meta_id` / `trace_id` are read from the body when it is a JSON object and are empty
+  otherwise, `attempts` is left out when unknown. `delete` and a retry below the cap do not warn. `TerminalDropReason`
+  is exported. No wire or envelope change (`schema_version` stays 1).
+- A throwing `onWarn` never reaches the settle path: the warning is written inside a guard, so the delivery is still
+  acked / committed / accepted / deleted.
+
 ## [1.6.0] - 2026-11-11
 
 ### Added

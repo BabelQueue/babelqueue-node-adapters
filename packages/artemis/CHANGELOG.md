@@ -9,6 +9,22 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-05
+
+### Changed
+- **A terminal drop with no DLQ sender is no longer silent (ADR-0044).** Without a `deadLetterSender` the consumer
+  accepted and dropped an exhausted handler failure, the `dead_letter` unknown-URN strategy, a poison body and a
+  version-gated delivery without a trace. Each now writes exactly one warning through the new `onWarn` option (default
+  `console.warn`): `BabelQueue: terminal drop, no dead-letter sender is configured: reason=exhausted meta_id=...
+  trace_id=... queue=orders attempts=3`, with `reason` `exhausted` (a failure that reached `maxTries`) or
+  `dead_letter_disabled` (the other three, which never write while the DLQ is off); `meta_id` / `trace_id` are empty for a
+  body that is not an envelope, `attempts` is left out when unknown. Not written for `unknownUrn: "delete"` (an explicit
+  choice), a retry below `maxTries`, a `fail` / `release` unknown URN (the broker's redelivery,
+  `max-delivery-attempts` and DLA own it, so it is not a terminal drop), or when a sender is set. `TerminalDropReason`
+  is exported. No wire or envelope change (`schema_version` stays 1).
+- A throwing `onWarn` never reaches the settle path: the warning is written inside a guard, so the delivery is still
+  acked / committed / accepted / deleted.
+
 ## [1.5.0] - 2026-11-11
 
 ### Added

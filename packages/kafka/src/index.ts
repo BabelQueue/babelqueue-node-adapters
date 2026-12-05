@@ -559,10 +559,21 @@ export interface KafkaConsumerOptions {
   producer?: KafkaProducerClient;
   /** The retry/DLQ topology; enables per-record retry, delay, and dead-lettering. */
   retryTopics?: RetryTopics;
-  /** Attempts before terminal dead-lettering (default 3). */
+  /**
+   * Attempts before terminal dead-lettering (default 3). It also bounds an unknown URN under `fail`: the record is
+   * redelivered (not committed) until this many deliveries have been counted, then dead-lettered or, with no DLQ,
+   * committed and dropped with a warning (ADR-0044).
+   */
   maxTries?: number;
   /** Strategy for a URN with no handler (default `fail`). */
   unknownUrn?: string;
+  /**
+   * Receives the terminal-drop warning (ADR-0044): with no DLQ topic configured, a record the consumer commits and
+   * drops (an exhausted retry, an unknown URN at the cap, the `dead_letter` strategy, a poison or version-gated
+   * record) writes exactly one `reason=exhausted|unknown_urn|dead_letter_disabled meta_id=... trace_id=... queue=...
+   * attempts=...` record (default `console.warn`).
+   */
+  onWarn?: (message: string) => void;
   /** Called for a poison record, an unmapped URN, or a throwing handler. */
   onError?: (error: unknown, envelope: IncomingEnvelope | null, payload: EachMessagePayload) => void;
   /**
@@ -576,6 +587,30 @@ export interface KafkaConsumerOptions {
   deadLetterObserver?: DeadLetterObserver;
 }
 
+/** Why a record was committed and dropped with no DLQ topic (ADR-0044 decision 2). */
+export type TerminalDropReason = "exhausted" | "unknown_urn" | "dead_letter_disabled";
+
+/** The most unknown-URN deliveries remembered at once; the oldest is forgotten first (a restart forgets all of them). */
+const MAX_TRACKED_DELIVERIES = 10_000;
+
+/** The `meta.id` / `trace_id` of a body when it is a JSON object carrying them as strings, else empty strings. */
+function bodyIdentifiers(value: Uint8Array | null | undefined): { metaId: string; traceId: string } {
+  const none = { metaId: "", traceId: "" };
+  if (!value) return none;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(value).toString("utf8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return none;
+    const record = parsed as { meta?: unknown; trace_id?: unknown };
+    const meta = record.meta !== null && typeof record.meta === "object" ? (record.meta as { id?: unknown }) : {};
+    return {
+      metaId: typeof meta.id === "string" ? meta.id : "",
+      traceId: typeof record.trace_id === "string" ? record.trace_id : "",
+    };
+  } catch {
+    return none;
+  }
+}
+
 // --- Poison handling (contract §6.5) --------------------------------------------
 
 /**
@@ -586,7 +621,39 @@ export interface KafkaConsumerOptions {
  */
 function decodeFailure(raw: string): BabelQueueError | null {
   const reason = envelopeViolation(raw);
-  return reason === null ? null : new BabelQueueError(`Undecodable BabelQueue body: ${reason}`);
+  if (reason !== null) return new BabelQueueError(`Undecodable BabelQueue body: ${reason}`);
+  // ADR-0045: a lone surrogate escape in any JSON string (a member name included) is poison. Decided here, not left to
+  // the core decoder (which returns `{}` for it only since core 1.16): the installed core may be older, and a newer one
+  // would otherwise hand the handler an envelope stripped of its data.
+  if (hasLoneSurrogateEscape(raw)) return new BabelQueueError("Undecodable BabelQueue body: lone surrogate escape in a string.");
+  return null;
+}
+
+/**
+ * Whether the (syntactically valid) JSON text carries a `\uXXXX` escape for a surrogate that is not part of a valid
+ * high+low pair (ADR-0045, RFC 7493 section 2.1). Hex digits are case-insensitive; an escaped backslash is not an
+ * escape start. In valid JSON a backslash occurs only inside a string, so a left-to-right scan is string-aware.
+ */
+function hasLoneSurrogateEscape(raw: string): boolean {
+  let i = raw.indexOf("\\");
+  while (i !== -1) {
+    if (raw[i + 1] !== "u") {
+      i = raw.indexOf("\\", i + 2);
+      continue;
+    }
+    const unit = parseInt(raw.slice(i + 2, i + 6), 16);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      if (raw[i + 6] !== "\\" || raw[i + 7] !== "u") return true;
+      const low = parseInt(raw.slice(i + 8, i + 12), 16);
+      if (!(low >= 0xdc00 && low <= 0xdfff)) return true;
+      i = raw.indexOf("\\", i + 12);
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    } else {
+      i = raw.indexOf("\\", i + 6);
+    }
+  }
+  return false;
 }
 
 /**
@@ -640,6 +707,9 @@ function poisonHeaders(recordJson: string, originalQueue: string, attempts: numb
 export class KafkaConsumer {
   private readonly maxTries: number;
   private readonly unknownUrn: string;
+  private readonly warn: (message: string) => void;
+  /** Deliveries of an unknown-URN record this process has seen under `fail`, keyed by topic/partition/offset. */
+  private readonly unknownUrnDeliveries = new Map<string, number>();
 
   constructor(
     private readonly consumer: KafkaConsumerClient,
@@ -648,6 +718,7 @@ export class KafkaConsumer {
   ) {
     this.maxTries = options.maxTries ?? 3;
     this.unknownUrn = options.unknownUrn ?? UnknownUrnStrategy.FAIL;
+    this.warn = options.onWarn ?? ((message) => console.warn(message));
   }
 
   /** Start the manual-commit consume loop (`autoCommit: false`); resolves when the consumer stops. */
@@ -732,7 +803,7 @@ export class KafkaConsumer {
         await this.commit(payload);
         return;
       case UnknownUrnStrategy.DEAD_LETTER:
-        await this.deadLetter(envelope as Envelope, payload, "unknown_urn");
+        await this.deadLetter(envelope as Envelope, payload, "unknown_urn", undefined, "dead_letter_disabled");
         await this.commit(payload);
         return;
       case UnknownUrnStrategy.RELEASE:
@@ -740,11 +811,37 @@ export class KafkaConsumer {
         await this.commit(payload);
         return;
       default: {
-        // FAIL: surface and do NOT commit — the record redelivers on the next poll.
+        // FAIL: surface and do NOT commit — the record redelivers on the next poll, but only `maxTries` times
+        // (ADR-0044): the deliveries are counted per offset in this process, on top of the attempts the record carries.
+        // At the cap the record goes to the DLQ or, with none, is dropped with a warning, and the offset is committed
+        // so the partition is never stuck on it.
         const error = new UnknownUrnError(urn);
-        this.report(error, envelope, payload);
-        throw error;
+        const key = `${payload.topic}:${payload.partition}:${payload.message.offset}`;
+        const seen = (this.unknownUrnDeliveries.get(key) ?? 0) + 1;
+        const counted = (typeof envelope.attempts === "number" ? envelope.attempts : 0) + seen;
+        if (counted < this.maxTries) {
+          this.rememberDelivery(key, seen);
+          this.report(error, envelope, payload);
+          throw error;
+        }
+        this.unknownUrnDeliveries.delete(key);
+        try {
+          await this.deadLetter(envelope as Envelope, payload, "unknown_urn", error, "unknown_urn", counted);
+          await this.commit(payload);
+        } finally {
+          this.report(error, envelope, payload);
+        }
+        return;
       }
+    }
+  }
+
+  private rememberDelivery(key: string, seen: number): void {
+    this.unknownUrnDeliveries.delete(key); // re-insert so the Map keeps the most recently seen entry last
+    this.unknownUrnDeliveries.set(key, seen);
+    if (this.unknownUrnDeliveries.size > MAX_TRACKED_DELIVERIES) {
+      const oldest = this.unknownUrnDeliveries.keys().next().value;
+      if (oldest !== undefined) this.unknownUrnDeliveries.delete(oldest);
     }
   }
 
@@ -755,10 +852,11 @@ export class KafkaConsumer {
       void error; // reported via onError afterwards; Kafka has nowhere to put the failure
       throw new BabelQueueError("Kafka per-record retry requires retry topics and/or a DLQ; neither is configured.");
     }
-    if (hasTiers && (envelope.attempts ?? 0) + 1 < this.maxTries) {
+    const counted = (envelope.attempts ?? 0) + 1;
+    if (hasTiers && counted < this.maxTries) {
       await this.republishRetry(payload, envelope);
     } else {
-      await this.deadLetter(envelope, payload, "failed", error);
+      await this.deadLetter(envelope, payload, "failed", error, "exhausted", counted);
     }
   }
 
@@ -781,9 +879,20 @@ export class KafkaConsumer {
     await this.produce(tier.topic, bumped, headers, payload.message.key);
   }
 
-  private async deadLetter(envelope: Envelope, payload: EachMessagePayload, reason: string, error?: unknown): Promise<void> {
+  private async deadLetter(
+    envelope: Envelope,
+    payload: EachMessagePayload,
+    reason: string,
+    error: unknown,
+    dropReason: TerminalDropReason,
+    counted?: number,
+  ): Promise<void> {
     const dlq = this.options.retryTopics?.dlqTopic ?? null;
-    if (!dlq) return; // dead-lettering disabled → degrade to commit-and-drop
+    if (!dlq) {
+      // dead-lettering disabled → degrade to commit-and-drop, a terminal drop that is never silent (ADR-0044)
+      this.warnTerminalDrop(dropReason, payload, envelope, counted ?? envelope.attempts ?? 0);
+      return;
+    }
     const original = this.originalTopic(payload);
     const annotated = annotate(envelope, reason, original, {
       attempts: envelope.attempts ?? 0,
@@ -812,10 +921,14 @@ export class KafkaConsumer {
 
   private async deadLetterPoison(payload: EachMessagePayload, cause: unknown): Promise<void> {
     const dlq = this.options.retryTopics?.dlqTopic ?? null;
-    if (!dlq) return; // dead-lettering disabled → degrade to commit-and-drop
-    this.requireProducer();
     const original = this.originalTopic(payload);
     const attempts = Math.max(headerInt(payload.message.headers, "bq-attempts", 0), 0);
+    if (!dlq) {
+      // dead-lettering disabled → degrade to commit-and-drop (logged, ADR-0044)
+      this.warnTerminalDrop("dead_letter_disabled", payload, bodyIdentifiers(payload.message.value), attempts);
+      return;
+    }
+    this.requireProducer();
     const record = poisonRecord(payload.message.value ?? Buffer.alloc(0), cause, original, attempts);
     const headers = poisonHeaders(record, original, attempts);
     await this.produceRaw(dlq, record, headers, payload.message.key);
@@ -824,7 +937,11 @@ export class KafkaConsumer {
 
   private async deadLetterRaw(payload: EachMessagePayload): Promise<void> {
     const dlq = this.options.retryTopics?.dlqTopic ?? null;
-    if (!dlq) return;
+    if (!dlq) {
+      // a version-gated record with dead-lettering off: committed and dropped, logged (ADR-0044)
+      this.warnTerminalDrop("dead_letter_disabled", payload, bodyIdentifiers(payload.message.value), undefined);
+      return;
+    }
     this.requireProducer();
     const { message } = payload;
     // Forward the original record verbatim (value, key, headers) so the DLQ copy keeps its provenance
@@ -838,6 +955,38 @@ export class KafkaConsumer {
     if (message.key !== undefined && message.key !== null) forwarded.key = Buffer.from(message.key);
     await this.options.producer!.send({ topic: dlq, messages: [forwarded] });
     this.notifyDeadLetter({ queue: this.originalTopic(payload), deadLetterQueue: dlq, reason: "" });
+  }
+
+  /**
+   * The terminal-drop warning (ADR-0044 decision 2): exactly one record through `onWarn`, as `key=value` pairs;
+   * `meta_id` / `trace_id` are empty when the body is not an envelope, `attempts` is left out when unknown.
+   */
+  private warnTerminalDrop(
+    reason: TerminalDropReason,
+    payload: EachMessagePayload,
+    ids: IncomingEnvelope | { metaId: string; traceId: string },
+    attempts: number | undefined,
+  ): void {
+    let metaId: unknown;
+    let traceId: unknown;
+    if ("metaId" in ids) {
+      ({ metaId, traceId } = ids);
+    } else {
+      metaId = (ids.meta as { id?: unknown } | null | undefined)?.id;
+      traceId = ids.trace_id;
+    }
+    const fields = [
+      `reason=${reason}`,
+      `meta_id=${typeof metaId === "string" ? metaId : ""}`,
+      `trace_id=${typeof traceId === "string" ? traceId : ""}`,
+      `queue=${this.originalTopic(payload)}`,
+    ];
+    if (attempts !== undefined) fields.push(`attempts=${attempts}`);
+    try {
+      this.warn(`BabelQueue: terminal drop, no dead-letter topic is configured: ${fields.join(" ")}`);
+    } catch {
+      // a failing warning sink must never reach the settle path (a throw here would skip or unwind the settlement)
+    }
   }
 
   /** Call the dead-letter observer without letting it affect settlement: a throw or a rejection is logged, not propagated. */

@@ -556,6 +556,66 @@ test("unknown URN with dead_letter dead-letters and accepts", async () => {
   assert.equal((EnvelopeCodec.decode(messageBody(dlq.sent[0]!)) as Envelope).dead_letter!.reason, "unknown_urn");
 });
 
+// --- ADR-0044: a terminal drop (no DLQ sender) writes exactly one warning ---------------------------------
+
+function dropFields(message: string): Record<string, string> {
+  return Object.fromEntries([...message.matchAll(/(\w+)=(\S*)/g)].map((m) => [m[1]!, m[2]!]));
+}
+
+test("no DLQ sender: an exhausted handler failure is accepted and logs reason=exhausted with ids, queue and attempts", async () => {
+  const warnings: string[] = [];
+  const env = envelope(2);
+  const { context: ctx, delivery } = context(incoming(env, { deliveryCount: 0 }));
+  await new ArtemisConsumer({ [URN]: () => { throw new Error("boom"); } }, { maxTries: 3, queue: "orders", onWarn: (m) => warnings.push(m), onError: () => undefined }).handle(ctx);
+  assert.equal(delivery.accepted, 1);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0]!), { reason: "exhausted", meta_id: env.meta.id, trace_id: "trace-1", queue: "orders", attempts: "3" });
+});
+
+test("no DLQ sender: the dead_letter strategy never writes and logs reason=dead_letter_disabled", async () => {
+  const warnings: string[] = [];
+  const { context: ctx, delivery } = context(incoming(envelope(0)));
+  await new ArtemisConsumer({}, { unknownUrn: UnknownUrnStrategy.DEAD_LETTER, queue: "orders", onWarn: (m) => warnings.push(m) }).handle(ctx);
+  assert.equal(delivery.accepted, 1);
+  assert.equal(warnings.length, 1);
+  assert.equal(dropFields(warnings[0]!)["reason"], "dead_letter_disabled");
+});
+
+test("no DLQ sender: a poison body is accepted and logged (reason=dead_letter_disabled, empty ids)", async () => {
+  const warnings: string[] = [];
+  const { context: ctx, delivery } = context({ body: "not-json" });
+  await new ArtemisConsumer({}, { queue: "orders", onWarn: (m) => warnings.push(m), onError: () => undefined }).handle(ctx);
+  assert.equal(delivery.accepted, 1);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0]!), { reason: "dead_letter_disabled", meta_id: "", trace_id: "", queue: "orders", attempts: "0" });
+});
+
+test("no DLQ sender: a version-gated delivery is accepted and logged with the ids of its body", async () => {
+  const warnings: string[] = [];
+  const env = envelope(0);
+  const message = incoming(env);
+  message.application_properties = { bq_schema_version: "2" };
+  const { context: ctx, delivery } = context(message);
+  await new ArtemisConsumer({}, { queue: "orders", onWarn: (m) => warnings.push(m), onError: () => undefined }).handle(ctx);
+  assert.equal(delivery.accepted, 1);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0]!), { reason: "dead_letter_disabled", meta_id: env.meta.id, trace_id: "trace-1", queue: "orders" });
+});
+
+test("no terminal-drop warning for a delete, a retry below the cap, a fail/release, or when a DLQ sender is set", async () => {
+  const warnings: string[] = [];
+  const onWarn = (m: string): void => void warnings.push(m);
+  const failing: BabelHandlers = { [URN]: () => { throw new Error("x"); } };
+  await new ArtemisConsumer({}, { unknownUrn: UnknownUrnStrategy.DELETE, onWarn }).handle(context(incoming(envelope(0))).context);
+  await new ArtemisConsumer({}, { unknownUrn: UnknownUrnStrategy.DELETE, onWarn, onError: () => undefined }).handle(context({ body: "not-json" }).context);
+  await new ArtemisConsumer({}, { unknownUrn: UnknownUrnStrategy.DELETE, onWarn, onError: () => undefined }).handle(context(gated("2")).context);
+  await new ArtemisConsumer(failing, { maxTries: 3, onWarn, onError: () => undefined }).handle(context(incoming(envelope(0))).context);
+  await new ArtemisConsumer({}, { unknownUrn: UnknownUrnStrategy.RELEASE, onWarn }).handle(context(incoming(envelope(0))).context);
+  await assert.rejects(new ArtemisConsumer({}, { onWarn, onError: () => undefined }).handle(context(incoming(envelope(0))).context));
+  await new ArtemisConsumer(failing, { maxTries: 3, deadLetterSender: new FakeSender(), onWarn, onError: () => undefined }).handle(context(incoming(envelope(2))).context);
+  assert.deepEqual(warnings, []);
+});
+
 // --- consumer: non-gate DLQ paths never lose the message on a failed DLQ write ---
 
 type DlqPath = { name: string; run: (dlq: AmqpSender, onError: (e: unknown) => void, delayMs?: number) => Promise<FakeDelivery>; reason?: string };
@@ -887,4 +947,74 @@ test("publishEnvelope with a delay carries bq_delay", async () => {
   const built = EnvelopeCodec.make(URN, {}, { queue: "orders" });
   await ArtemisPublisher.create(sender, "orders").publishEnvelope(built, { delayMs: 15000 });
   assert.equal(sender.sent[0]!.application_properties?.["bq_delay"], "15000");
+});
+
+// --- ADR-0045: core 1.16 `decode` returns `{}` for a lone surrogate escape; the adapter must route it to poison ---
+
+const BACKSLASH = String.fromCharCode(92);
+
+/** The same scan as core 1.16 `EnvelopeCodec.decode` (ADR-0045); the installed core may be older, so the test brings it. */
+function coreHasLoneSurrogate(raw: string): boolean {
+  for (let i = raw.indexOf(BACKSLASH); i !== -1; i = raw.indexOf(BACKSLASH, i + 1)) {
+    if (raw[i + 1] === BACKSLASH) {
+      i += 1;
+      continue;
+    }
+    if (raw[i + 1] !== "u") continue;
+    const unit = parseInt(raw.slice(i + 2, i + 6), 16);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = raw[i + 6] === BACKSLASH && raw[i + 7] === "u" ? parseInt(raw.slice(i + 8, i + 12), 16) : NaN;
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 11;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Replace `EnvelopeCodec.decode` with the core 1.16 behaviour for the rest of the test (restored by the test context). */
+function mimicCore116Decode(t: { mock: { method: (object: object, name: "decode", impl: (raw: string) => unknown) => unknown } }): void {
+  const original = EnvelopeCodec.decode.bind(EnvelopeCodec) as (raw: string) => unknown;
+  t.mock.method(EnvelopeCodec, "decode", (raw: string) => (coreHasLoneSurrogate(raw) ? {} : original(raw)));
+}
+
+/** A valid envelope whose `data` carries a valid surrogate pair and then an unpaired one. */
+function loneSurrogateBody(env: Envelope): string {
+  const raw = EnvelopeCodec.encode(env);
+  const marker = "\"order_id\":7";
+  assert.ok(raw.includes(marker));
+  return raw.replace(marker, `${marker},"note":"${BACKSLASH}ud83d${BACKSLASH}ude00${BACKSLASH}ud800"`);
+}
+
+const throwingSink = (): void => {
+  throw new Error("warning sink down");
+};
+
+// The installed core (1.14) still hands such a body to the handler; core >= 1.16 turns it into poison, which is
+// what these adapters rely on (they only call `EnvelopeCodec.accepts` on the decoded envelope).
+for (const label of ["core 1.16 decode (mimicked)"]) {
+  test(`lone surrogate: written to the DLQ as a poison record and accepted after the write, never handled (${label})`, async (t) => {
+    if (label.startsWith("core 1.16")) mimicCore116Decode(t);
+    const dlq = new FakeSender();
+    const body = loneSurrogateBody(envelope(0));
+    const { context: ctx, delivery } = context({ body });
+    let handled = 0;
+    await new ArtemisConsumer({ [URN]: () => void (handled += 1) }, { deadLetterSender: dlq, queue: "orders", onError: () => undefined }).handle(ctx);
+    assert.equal(handled, 0);
+    assert.equal(delivery.accepted, 1);
+    assert.equal(dlq.sent.length, 1);
+    const record = JSON.parse(messageBody(dlq.sent[0]!)) as { raw: string; dead_letter: { reason: string } };
+    assert.equal(record.raw, body);
+    assert.equal(record.dead_letter.reason, "poison");
+  });
+}
+
+test("a throwing onWarn does not skip the accept of a dropped delivery", async () => {
+  const exhausted = context(incoming(envelope(2), { deliveryCount: 0 }));
+  await new ArtemisConsumer({ [URN]: () => { throw new Error("x"); } }, { maxTries: 3, onWarn: throwingSink, onError: () => undefined }).handle(exhausted.context);
+  assert.equal(exhausted.delivery.accepted, 1);
+  const poison = context({ body: "not-json" });
+  await new ArtemisConsumer({}, { onWarn: throwingSink, onError: () => undefined }).handle(poison.context);
+  assert.equal(poison.delivery.accepted, 1);
 });

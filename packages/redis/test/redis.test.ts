@@ -242,6 +242,63 @@ test("deadLetterQueue: null still drops an exhausted message and degrades unknow
   assert.equal(unknown.called("legacyAck").length, 1);
 });
 
+// --- ADR-0044: a terminal drop (DLQ off) writes exactly one warning --------------------------------------
+
+/** The `key=value` fields of a terminal-drop warning. */
+function dropFields(message: string): Record<string, string> {
+  return Object.fromEntries([...message.matchAll(/(\w+)=(\S*)/g)].map((m) => [m[1]!, m[2]!]));
+}
+
+test("deadLetterQueue: null logs one terminal-drop warning for an exhausted message, with reason, ids, queue and attempts", async () => {
+  const warnings: string[] = [];
+  const env = envelope(2);
+  await new RedisConsumer(new FakeRedis(), "orders", failing, { maxTries: 3, deadLetterQueue: null, onWarn: (m) => warnings.push(m) }).handle(
+    legacy(EnvelopeCodec.encode(env)),
+  );
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0]!), {
+    reason: "exhausted",
+    meta_id: env.meta.id,
+    trace_id: "trace-1",
+    queue: "orders",
+    attempts: "3",
+  });
+});
+
+test("deadLetterQueue: null logs reason unknown_urn at the cap and dead_letter_disabled for the dead_letter strategy", async () => {
+  const atCap: string[] = [];
+  await new RedisConsumer(new FakeRedis(), "orders", {}, { maxTries: 3, deadLetterQueue: null, onWarn: (m) => atCap.push(m) }).handle(
+    legacy(EnvelopeCodec.encode(envelope(2))),
+  );
+  assert.equal(atCap.length, 1);
+  assert.equal(dropFields(atCap[0]!)["reason"], "unknown_urn");
+  assert.equal(dropFields(atCap[0]!)["attempts"], "3");
+
+  const strategy: string[] = [];
+  const client = new FakeRedis();
+  await new RedisConsumer(client, "orders", {}, { unknownUrn: UnknownUrnStrategy.DEAD_LETTER, deadLetterQueue: null, onWarn: (m) => strategy.push(m) }).handle(
+    legacy(EnvelopeCodec.encode(envelope())),
+  );
+  assert.equal(strategy.length, 1);
+  assert.equal(dropFields(strategy[0]!)["reason"], "dead_letter_disabled");
+  assert.equal(client.called("legacyAck").length, 1);
+});
+
+test("deadLetterQueue: null does not warn for a retry below the cap, an explicit delete, or a poison body", async () => {
+  const warnings: string[] = [];
+  const options = { deadLetterQueue: null, onWarn: (m: string) => warnings.push(m) };
+  await new RedisConsumer(new FakeRedis(), "orders", failing, { ...options, maxTries: 3 }).handle(legacy(EnvelopeCodec.encode(envelope(0))));
+  await new RedisConsumer(new FakeRedis(), "orders", {}, { ...options, unknownUrn: UnknownUrnStrategy.DELETE }).handle(legacy(EnvelopeCodec.encode(envelope())));
+  await new RedisConsumer(new FakeRedis(), "orders", {}, options).handle(legacy("not-json"));
+  assert.deepEqual(warnings, []);
+});
+
+test("a dead-letter queue that is on never writes the terminal-drop warning", async () => {
+  const warnings: string[] = [];
+  await new RedisConsumer(new FakeRedis(), "orders", failing, { maxTries: 3, onWarn: (m) => warnings.push(m) }).handle(legacy(EnvelopeCodec.encode(envelope(2))));
+  assert.deepEqual(warnings, []);
+});
+
 // --- exact bytes: a body that is not valid UTF-8 (ADR-0035 section 1, no U+FFFD substitution) ----------
 
 const BAD_BYTES = Buffer.from([0x7b, 0xff, 0xfe, 0x20, 0x6e, 0x6f, 0x74, 0x2d, 0x6a, 0x73, 0x6f, 0x6e]); // `{\xff\xfe not-json`
@@ -748,4 +805,73 @@ test("a zset exhausted message is dead-lettered to queues:<q>.dlq with the notif
   const call = client.called("zsetDeadLetter");
   assert.equal(call.length, 1);
   assert.deepEqual(call[0]!.keys, ["queues:orders:reserved", "queues:orders.dlq", "queues:orders.dlq:notify"]);
+});
+
+// --- ADR-0045: core 1.16 `decode` returns `{}` for a lone surrogate escape; the adapter must route it to poison ---
+
+const BACKSLASH = String.fromCharCode(92);
+
+/** The same scan as core 1.16 `EnvelopeCodec.decode` (ADR-0045); the installed core may be older, so the test brings it. */
+function coreHasLoneSurrogate(raw: string): boolean {
+  for (let i = raw.indexOf(BACKSLASH); i !== -1; i = raw.indexOf(BACKSLASH, i + 1)) {
+    if (raw[i + 1] === BACKSLASH) {
+      i += 1;
+      continue;
+    }
+    if (raw[i + 1] !== "u") continue;
+    const unit = parseInt(raw.slice(i + 2, i + 6), 16);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = raw[i + 6] === BACKSLASH && raw[i + 7] === "u" ? parseInt(raw.slice(i + 8, i + 12), 16) : NaN;
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 11;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Replace `EnvelopeCodec.decode` with the core 1.16 behaviour for the rest of the test (restored by the test context). */
+function mimicCore116Decode(t: { mock: { method: (object: object, name: "decode", impl: (raw: string) => unknown) => unknown } }): void {
+  const original = EnvelopeCodec.decode.bind(EnvelopeCodec) as (raw: string) => unknown;
+  t.mock.method(EnvelopeCodec, "decode", (raw: string) => (coreHasLoneSurrogate(raw) ? {} : original(raw)));
+}
+
+/** A valid envelope whose `data` carries a valid surrogate pair and then an unpaired one. */
+function loneSurrogateBody(env: Envelope): string {
+  const raw = EnvelopeCodec.encode(env);
+  const marker = "\"order_id\":7";
+  assert.ok(raw.includes(marker));
+  return raw.replace(marker, `${marker},"note":"${BACKSLASH}ud83d${BACKSLASH}ude00${BACKSLASH}ud800"`);
+}
+
+const throwingSink = (): void => {
+  throw new Error("warning sink down");
+};
+
+// The installed core (1.14) still hands such a body to the handler; core >= 1.16 turns it into poison, which is
+// what these adapters rely on (they only call `EnvelopeCodec.accepts` on the decoded envelope).
+for (const label of ["core 1.16 decode (mimicked)"]) {
+  test(`lone surrogate: dead-lettered as a poison record and never handled, with the DLQ on or off (${label})`, async (t) => {
+    if (label.startsWith("core 1.16")) mimicCore116Decode(t);
+    const body = loneSurrogateBody(envelope(0));
+    for (const deadLetterQueue of [undefined, null]) {
+      const client = new FakeRedis();
+      let handled = 0;
+      await new RedisConsumer(client, "orders", { [URN]: () => void (handled += 1) }, { ...(deadLetterQueue === null ? { deadLetterQueue } : {}), onError: () => undefined }).handle(legacy(body));
+      assert.equal(handled, 0);
+      const dlq = client.called("legacyDeadLetter");
+      assert.equal(dlq.length, 1);
+      assert.equal(dlq[0]!.args[1], body, "the reservation is released by its exact raw value");
+      assert.equal((JSON.parse(dlq[0]!.args[2]!) as { raw: string }).raw, body);
+    }
+  });
+}
+
+test("a throwing onWarn does not break the settle of a dropped message", async () => {
+  const client = new FakeRedis();
+  await new RedisConsumer(client, "orders", failing, { maxTries: 3, deadLetterQueue: null, onWarn: throwingSink, onError: () => undefined }).handle(
+    legacy(EnvelopeCodec.encode(envelope(2))),
+  );
+  assert.equal(client.called("legacyAck").length, 1);
 });

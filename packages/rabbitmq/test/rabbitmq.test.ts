@@ -136,10 +136,42 @@ test("routes by the body URN when the type property is absent", async () => {
 
 // --- unknown URN --------------------------------------------------------------
 
-test("unknown URN with fail throws and does not ack", async () => {
+test("unknown URN with fail reports, requeues with attempts + 1 and acks below the cap (no unbounded redelivery)", async () => {
   const channel = new FakeChannel();
-  await assert.rejects(new RabbitMQConsumer(channel, "orders", {}).handle(incoming(envelope())), UnknownUrnError);
-  assert.equal(channel.acked, 0);
+  let reported: unknown;
+  await new RabbitMQConsumer(channel, "orders", {}, { maxTries: 3, onError: (e: unknown) => { reported = e; } }).handle(incoming(envelope(0)));
+  assert.ok(reported instanceof UnknownUrnError);
+  const requeue = channel.sent.find((s) => s.queue === "orders");
+  assert.equal((EnvelopeCodec.decode(requeue!.body) as Envelope).attempts, 1);
+  assert.equal(channel.sent.filter((s) => s.queue === "orders.dlq").length, 0);
+  assert.equal(channel.acked, 1);
+});
+
+test("unknown URN with fail dead-letters (reason unknown_urn) when the cap is reached", async () => {
+  const channel = new FakeChannel();
+  await new RabbitMQConsumer(channel, "orders", {}, { maxTries: 3 }).handle(incoming(envelope(2)));
+  const dlq = channel.sent.find((s) => s.queue === "orders.dlq");
+  assert.equal((EnvelopeCodec.decode(dlq!.body) as Envelope).dead_letter!.reason, "unknown_urn");
+  assert.equal(channel.sent.filter((s) => s.queue === "orders").length, 0);
+  assert.equal(channel.acked, 1);
+});
+
+test("an unknown URN under fail ends after maxTries deliveries when the redelivered copy is fed back", async () => {
+  const channel = new FakeChannel();
+  const warnings: string[] = [];
+  const consumer = new RabbitMQConsumer(channel, "orders", {}, { maxTries: 3, deadLetterQueue: null, onWarn: (m) => warnings.push(m) });
+  let delivered = 0;
+  let next: AmqpMessage | undefined = incoming(envelope(0));
+  while (next !== undefined && delivered < 10) {
+    delivered += 1;
+    const before = channel.sent.length;
+    await consumer.handle(next);
+    const requeued = channel.sent.slice(before).find((s) => s.queue === "orders");
+    next = requeued === undefined ? undefined : { content: Buffer.from(requeued.body, "utf8") };
+  }
+  assert.equal(delivered, 3);
+  assert.equal(channel.acked, 3);
+  assert.equal(warnings.length, 1);
 });
 
 test("unknown URN with delete acks without routing", async () => {
@@ -280,6 +312,66 @@ test("observer: a custom deadLetterQueue is reported", async () => {
   assert.deepEqual(events, [{ queue: "orders", deadLetterQueue: "graveyard", reason: "failed" }]);
 });
 
+// --- ADR-0044: a terminal drop with the DLQ off writes exactly one warning -----------------------------------
+
+function dropFields(message: string): Record<string, string> {
+  return Object.fromEntries([...message.matchAll(/(\w+)=(\S*)/g)].map((m) => [m[1]!, m[2]!]));
+}
+
+test("DLQ off: an exhausted handler failure is acked, writes nothing and logs reason=exhausted with ids, queue and attempts", async () => {
+  const channel = new FakeChannel();
+  const warnings: string[] = [];
+  const env = envelope(2);
+  await new RabbitMQConsumer(channel, "orders", { [URN]: () => { throw new Error("boom"); } }, { maxTries: 3, deadLetterQueue: null, onWarn: (m) => warnings.push(m) }).handle(
+    incoming(env),
+  );
+  assert.equal(channel.sent.length, 0);
+  assert.equal(channel.acked, 1);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0]!), { reason: "exhausted", meta_id: env.meta.id, trace_id: "trace-1", queue: "orders", attempts: "3" });
+});
+
+test("DLQ off: an unknown URN under fail at the cap logs reason=unknown_urn", async () => {
+  const channel = new FakeChannel();
+  const warnings: string[] = [];
+  await new RabbitMQConsumer(channel, "orders", {}, { maxTries: 3, deadLetterQueue: null, onWarn: (m) => warnings.push(m) }).handle(incoming(envelope(2)));
+  assert.equal(channel.sent.length, 0);
+  assert.equal(channel.acked, 1);
+  assert.equal(warnings.length, 1);
+  assert.equal(dropFields(warnings[0]!)["reason"], "unknown_urn");
+});
+
+test("DLQ off: the dead_letter strategy never writes and logs reason=dead_letter_disabled", async () => {
+  const channel = new FakeChannel();
+  const warnings: string[] = [];
+  await new RabbitMQConsumer(channel, "orders", {}, { unknownUrn: UnknownUrnStrategy.DEAD_LETTER, deadLetterQueue: null, onWarn: (m) => warnings.push(m) }).handle(
+    incoming(envelope()),
+  );
+  assert.equal(channel.sent.length, 0);
+  assert.equal(channel.acked, 1);
+  assert.equal(warnings.length, 1);
+  assert.equal(dropFields(warnings[0]!)["reason"], "dead_letter_disabled");
+});
+
+test("DLQ off: a body that is not an envelope is acked, dropped and logged (reason=dead_letter_disabled, empty ids)", async () => {
+  const channel = new FakeChannel();
+  const warnings: string[] = [];
+  await new RabbitMQConsumer(channel, "orders", {}, { deadLetterQueue: null, onWarn: (m) => warnings.push(m) }).handle({ content: Buffer.from("not-json", "utf8") });
+  assert.equal(channel.sent.length, 0);
+  assert.equal(channel.acked, 1);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0]!), { reason: "dead_letter_disabled", meta_id: "", trace_id: "", queue: "orders" });
+});
+
+test("DLQ off: no warning for a retry below the cap, an explicit delete or a delivery with the DLQ on", async () => {
+  const warnings: string[] = [];
+  const onWarn = (m: string): void => { warnings.push(m); };
+  await new RabbitMQConsumer(new FakeChannel(), "orders", { [URN]: () => { throw new Error("x"); } }, { maxTries: 3, deadLetterQueue: null, onWarn }).handle(incoming(envelope(0)));
+  await new RabbitMQConsumer(new FakeChannel(), "orders", {}, { unknownUrn: UnknownUrnStrategy.DELETE, deadLetterQueue: null, onWarn }).handle(incoming(envelope()));
+  await new RabbitMQConsumer(new FakeChannel(), "orders", { [URN]: () => { throw new Error("x"); } }, { maxTries: 1, onWarn }).handle(incoming(envelope(0)));
+  assert.deepEqual(warnings, []);
+});
+
 test("observer: not called on success, retry, drop (dlq null) or delete", async () => {
   const { events, observer } = recorder();
   const ok = new FakeChannel();
@@ -287,9 +379,9 @@ test("observer: not called on success, retry, drop (dlq null) or delete", async 
   const retry = new FakeChannel();
   await new RabbitMQConsumer(retry, "orders", { [URN]: () => { throw new Error("x"); } }, { maxTries: 3, deadLetterObserver: observer }).handle(incoming(envelope(0)));
   const drop = new FakeChannel();
-  await new RabbitMQConsumer(drop, "orders", { [URN]: () => { throw new Error("x"); } }, { maxTries: 1, deadLetterQueue: null, deadLetterObserver: observer }).handle(incoming(envelope(0)));
+  await new RabbitMQConsumer(drop, "orders", { [URN]: () => { throw new Error("x"); } }, { maxTries: 1, deadLetterQueue: null, deadLetterObserver: observer, onWarn: () => undefined }).handle(incoming(envelope(0)));
   const dropRaw = new FakeChannel();
-  await new RabbitMQConsumer(dropRaw, "orders", {}, { deadLetterQueue: null, deadLetterObserver: observer }).handle({ content: Buffer.from("not-json", "utf8") });
+  await new RabbitMQConsumer(dropRaw, "orders", {}, { deadLetterQueue: null, deadLetterObserver: observer, onWarn: () => undefined }).handle({ content: Buffer.from("not-json", "utf8") });
   const del = new FakeChannel();
   await new RabbitMQConsumer(del, "orders", {}, { unknownUrn: UnknownUrnStrategy.DELETE, deadLetterObserver: observer }).handle(incoming(envelope()));
   assert.deepEqual(events, []);
@@ -375,4 +467,77 @@ test("otel publish without options.queue writes meta.queue \"default\" (publishE
   await otelPublish(tracer, "urn:babel:orders:created", { order_id: 7 }, (env) => publisher.publishEnvelope(env));
   assert.equal((EnvelopeCodec.decode(channel.sent[0]!.body) as Envelope).meta.queue, "default");
   assert.equal(exporter.getFinishedSpans()[0]!.name, "send default");
+});
+
+// --- ADR-0045: core 1.16 `decode` returns `{}` for a lone surrogate escape; the adapter must route it to poison ---
+
+const BACKSLASH = String.fromCharCode(92);
+
+/** The same scan as core 1.16 `EnvelopeCodec.decode` (ADR-0045); the installed core may be older, so the test brings it. */
+function coreHasLoneSurrogate(raw: string): boolean {
+  for (let i = raw.indexOf(BACKSLASH); i !== -1; i = raw.indexOf(BACKSLASH, i + 1)) {
+    if (raw[i + 1] === BACKSLASH) {
+      i += 1;
+      continue;
+    }
+    if (raw[i + 1] !== "u") continue;
+    const unit = parseInt(raw.slice(i + 2, i + 6), 16);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = raw[i + 6] === BACKSLASH && raw[i + 7] === "u" ? parseInt(raw.slice(i + 8, i + 12), 16) : NaN;
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 11;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Replace `EnvelopeCodec.decode` with the core 1.16 behaviour for the rest of the test (restored by the test context). */
+function mimicCore116Decode(t: { mock: { method: (object: object, name: "decode", impl: (raw: string) => unknown) => unknown } }): void {
+  const original = EnvelopeCodec.decode.bind(EnvelopeCodec) as (raw: string) => unknown;
+  t.mock.method(EnvelopeCodec, "decode", (raw: string) => (coreHasLoneSurrogate(raw) ? {} : original(raw)));
+}
+
+/** A valid envelope whose `data` carries a valid surrogate pair and then an unpaired one. */
+function loneSurrogateBody(env: Envelope): string {
+  const raw = EnvelopeCodec.encode(env);
+  const marker = "\"order_id\":7";
+  assert.ok(raw.includes(marker));
+  return raw.replace(marker, `${marker},"note":"${BACKSLASH}ud83d${BACKSLASH}ude00${BACKSLASH}ud800"`);
+}
+
+const throwingSink = (): void => {
+  throw new Error("warning sink down");
+};
+
+// The installed core (1.14) still hands such a body to the handler; core >= 1.16 turns it into poison, which is
+// what these adapters rely on (they only call `EnvelopeCodec.accepts` on the decoded envelope).
+for (const label of ["core 1.16 decode (mimicked)"]) {
+  test(`lone surrogate: forwarded raw to the DLQ and acked, never handled (${label})`, async (t) => {
+    if (label.startsWith("core 1.16")) mimicCore116Decode(t);
+    const channel = new FakeChannel();
+    const body = loneSurrogateBody(envelope(0));
+    let handled = 0;
+    let reported: unknown;
+    await new RabbitMQConsumer(channel, "orders", { [URN]: () => void (handled += 1) }, { onError: (e: unknown) => { reported = e; } }).handle({
+      content: Buffer.from(body, "utf8"),
+      properties: amqpProperties(envelope(0)),
+    });
+    assert.equal(handled, 0);
+    assert.ok(reported);
+    assert.equal(channel.sent.find((s) => s.queue === "orders.dlq")!.body, body);
+    assert.equal(channel.acked, 1);
+  });
+}
+
+test("a throwing onWarn does not skip the ack of a dropped delivery", async () => {
+  const channel = new FakeChannel();
+  await new RabbitMQConsumer(channel, "orders", { [URN]: () => { throw new Error("x"); } }, { maxTries: 3, deadLetterQueue: null, onWarn: throwingSink, onError: () => undefined }).handle(
+    incoming(envelope(2)),
+  );
+  assert.equal(channel.acked, 1);
+  const unknown = new FakeChannel();
+  await new RabbitMQConsumer(unknown, "orders", {}, { maxTries: 1, deadLetterQueue: null, onWarn: throwingSink, onError: () => undefined }).handle(incoming(envelope(0)));
+  assert.equal(unknown.acked, 1);
 });
