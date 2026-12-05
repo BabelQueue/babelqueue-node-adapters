@@ -385,6 +385,12 @@ export interface ReserveResult {
   reservation?: Reservation;
   /** Zset only: the delivery count the handler is told (`job.attempts + 1`); absent on poison. */
   attempts?: number;
+  /**
+   * Zset only, with `outcome: "poison"`: the body is valid JSON but carries no supported `meta.schema_version`
+   * (no `meta`, or the version is missing, `null` or not 1). The runtime reports it as a non-conformant envelope,
+   * the same diagnosis the legacy layout gives, rather than as an undecodable body.
+   */
+  unsupportedVersion?: true;
 }
 
 /**
@@ -581,7 +587,16 @@ export class RedisQueue {
     // double) falls back to the `reserved == job` signal.
     const poison = reply.length >= 3 ? readValue(reply[2])[0] === "1" : raw === reserved;
     if (poison) return { outcome: "poison", raw, reservation: { ...reservation, poison: true } };
-    return { outcome: "delivered", raw, reservation, attempts: attemptsOf(raw) + 1 };
+    // A body without `meta`, or whose `meta.schema_version` is missing, `null` or not the supported 1, is poison
+    // (error-handling.md section 7, message-envelope.md section 8 rule 2). The script has already moved it to
+    // `:reserved` with `attempts + 1`, so it is settled like any other poison reservation: the unconditional
+    // poison dead-letter removes that exact member and the handler is never called. Invalid UTF-8 stays on
+    // the `rawBytes` poison path in the runtime.
+    const attempts = attemptsOf(raw) + 1;
+    if (rawBytes === undefined && !schemaVersionSupported(raw)) {
+      return { outcome: "poison", raw, reservation: { ...reservation, poison: true }, attempts, unsupportedVersion: true };
+    }
+    return { outcome: "delivered", raw, reservation, attempts };
   }
 
   /** Acknowledge. Legacy: false (plus a warning) if the reservation had already expired. */
@@ -664,6 +679,23 @@ export class RedisQueue {
     this.warn(
       `reservation expired: queue "${this.queue}" token ${reservation.token} was already swept or settled; left the queue untouched`,
     );
+    return false;
+  }
+}
+
+/**
+ * Whether a raw body carries a supported `meta.schema_version` (exactly `EnvelopeCodec.SCHEMA_VERSION`). A body that is
+ * not a JSON object, has no `meta` object, or whose `schema_version` is missing, `null` or another value is
+ * not supported: the consumer cannot interpret it, so it is poison, not a delivery.
+ */
+function schemaVersionSupported(raw: string): boolean {
+  try {
+    const decoded: unknown = JSON.parse(raw);
+    if (decoded === null || typeof decoded !== "object" || Array.isArray(decoded)) return false;
+    const meta = (decoded as { meta?: unknown }).meta;
+    if (meta === null || typeof meta !== "object" || Array.isArray(meta)) return false;
+    return (meta as { schema_version?: unknown }).schema_version === EnvelopeCodec.SCHEMA_VERSION;
+  } catch {
     return false;
   }
 }
@@ -979,6 +1011,14 @@ export class RedisConsumer {
     const reservation = result.reservation as Reservation;
     // `rawBytes` is only set for a stored value that is not valid UTF-8: poison even when cjson could decode it
     // (broker-bindings section 1.1, "Invalid UTF-8"). It is never delivered, retried or re-published.
+    if (result.unsupportedVersion === true && reservation.rawBytes === undefined) {
+      // A parseable body without a supported `meta.schema_version`: same report as the legacy layout's
+      // `handle()` path (a non-conformant envelope, with the decoded body), never the "undecodable" one.
+      const error = new BabelQueueError("Rejected a non-conformant BabelQueue envelope from Redis.");
+      this.report(error, EnvelopeCodec.decode(reservation.raw), reservation.raw);
+      await this.deadLetterPoison(reservation, error);
+      return;
+    }
     if (result.outcome === "poison" || reservation.rawBytes !== undefined) {
       // Undecodable body, non-numeric attempts (A1) or invalid UTF-8: dead-letter it as a poison record
       // (ADR-0035) and leave no residue.

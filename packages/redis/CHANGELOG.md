@@ -9,6 +9,21 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-05
+
+### Fixed
+- A zset-layout body without `meta`, or whose `meta.schema_version` is missing, `null` or not the supported `1`, is now
+  classified as poison by `RedisQueue.reserve()` (outcome `poison`, still moved to `:reserved` with `attempts + 1` by the
+  reserve script) instead of being reported as `delivered`. The consumer dead-letters it as a poison record
+  (`reason: "poison"`, original bytes kept) before any handler runs and regardless of the `deadLetterQueue` setting, per
+  `error-handling.md` section 7 and `message-envelope.md` section 8 rule 2. Conformance 1.12.0
+  (`redis_layout.reserve`: `schema-version-2-is-poison`, `schema-version-missing-is-poison`,
+  `schema-version-null-is-poison`, `meta-missing-is-poison`) passes. No wire or envelope change (`schema_version` stays 1).
+
+### Changed
+- Vendored conformance suite 1.8.0 -> 1.12.0. The CI `conformance` job now compares each package's vendored copy with the
+  release named by its own `test/conformance/CONFORMANCE_VERSION`.
+
 ## [1.7.0] - 2026-12-03
 
 ### Added

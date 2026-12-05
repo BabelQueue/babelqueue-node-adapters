@@ -125,6 +125,39 @@ test("a non-conformant message is dead-lettered as an ADR-0035 poison record and
   assertPoisonRecord(dlq[0]!.args[2]!, "not-json", "orders");
 });
 
+test("legacy: a body without meta or with a missing, null or unsupported meta.schema_version is poison, never handled", async () => {
+  const bodies = [
+    '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"attempts":0}',
+    '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"id":"i","queue":"orders","lang":"php"},"attempts":0}',
+    '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"schema_version":null},"attempts":0}',
+    '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"schema_version":2},"attempts":0}',
+  ];
+  for (const deadLetterQueue of [undefined, null] as const) {
+    for (const body of bodies) {
+      const client = new FakeRedis();
+      const handled: string[] = [];
+      const errors: Error[] = [];
+      const consumer = new RedisConsumer(
+        client,
+        "orders",
+        { [URN]: (_envelope, raw) => { handled.push(raw); } },
+        { ...(deadLetterQueue === null ? { deadLetterQueue: null } : {}), onError: (e: unknown) => errors.push(e as Error) },
+      );
+
+      await consumer.handle(legacy(body));
+
+      assert.deepEqual(handled, [], body);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0]!.message, /non-conformant BabelQueue envelope/);
+      const dlq = client.called("legacyDeadLetter");
+      assert.equal(dlq.length, 1, body);
+      assert.equal(dlq[0]!.keys[2], "orders.dlq", "poison goes to <queue>.dlq even with the dead-letter list disabled");
+      assert.equal(dlq[0]!.args[1], body, "the reservation is released by its exact raw value");
+      assertPoisonRecord(dlq[0]!.args[2]!, body, "orders");
+    }
+  }
+});
+
 test("a strict JSON object that is not an envelope is spliced, every original byte kept", async () => {
   const client = new FakeRedis();
   const body = '{"data":{"n":9007199254740993,"big":1e400},"x":1}';
@@ -425,15 +458,43 @@ test("zset reserve trusts the script's poison flag, and falls back to reserved =
   const client = new FakeRedis();
   const queue = new RedisQueue(client, "orders", { layout: "zset" });
   const a = '{"attempts":1e999}';
+  const ok = '{"attempts":1,"meta":{"schema_version":1}}';
   // the flag says poison even though reserved differs from the body ...
   client.zsetReserves.push([a, "other", "1"]);
   assert.equal((await queue.reserve()).outcome, "poison");
   // ... and a delivered flag wins even for identical strings
-  client.zsetReserves.push([a, a, "0"]);
+  client.zsetReserves.push([ok, ok, "0"]);
   assert.equal((await queue.reserve()).outcome, "delivered");
   // a two-element reply (older double) keeps the equality signal
   client.zsetReserves.push([a, a]);
   assert.equal((await queue.reserve()).outcome, "poison");
+});
+
+test("zset reserve: a body without meta or with a missing, null or unsupported meta.schema_version is poison (error-handling section 7)", async () => {
+  const bodies = [
+    '{"job":"urn:x","data":{},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":{"id":"i"},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":{"schema_version":null},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":{"schema_version":2},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":{"schema_version":"1"},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":[],"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":null,"attempts":0}',
+  ];
+  for (const body of bodies) {
+    const client = new FakeRedis();
+    const queue = new RedisQueue(client, "orders", { layout: "zset" });
+    client.zsetReserves.push([body, body.replace('"attempts":0', '"attempts":1'), "0"]);
+    const result = await queue.reserve();
+    assert.equal(result.outcome, "poison", body);
+    assert.equal(result.raw, body);
+    assert.equal(result.attempts, 1, "attempts is still bumped, as the script moved the member");
+    assert.equal((result.reservation as { poison?: boolean }).poison, true, body);
+  }
+  const client = new FakeRedis();
+  const queue = new RedisQueue(client, "orders", { layout: "zset" });
+  const ok = '{"job":"urn:x","data":{},"meta":{"schema_version":1},"attempts":0}';
+  client.zsetReserves.push([ok, ok.replace('"attempts":0', '"attempts":1'), "0"]);
+  assert.equal((await queue.reserve()).outcome, "delivered");
 });
 
 test("a zset dead-letter whose reservation was already recovered writes nothing and warns", async () => {
@@ -471,7 +532,7 @@ test("a terminal-failure dead-letter of a non-poison reservation keeps the ZREM 
   const client = new FakeRedis();
   client.gateReply = 0;
   const queue = new RedisQueue(client, "orders", { layout: "zset", onWarn: () => undefined });
-  client.zsetReserves.push(['{"attempts":1}', '{"attempts":2}', "0"]);
+  client.zsetReserves.push(['{"attempts":1,"meta":{"schema_version":1}}', '{"attempts":2,"meta":{"schema_version":1}}', "0"]);
   const delivered = await queue.reserve();
   assert.equal(delivered.outcome, "delivered");
   assert.equal(await queue.deadLetter(delivered.reservation!), false);

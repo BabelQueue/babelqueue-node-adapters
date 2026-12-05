@@ -166,6 +166,52 @@ live("zset: the reserve script flags a non-JSON body as poison explicitly", asyn
   assert.equal(result.attempts, undefined);
 });
 
+live("zset: a body without meta or with a missing, null or unsupported schema_version is poison, never handled (error-handling section 7)", async (client, name) => {
+  for (const deadLetterQueue of [undefined, null] as const) {
+    const keys = zsetKeys(name);
+    const poison = [
+      '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"attempts":0}',
+      '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"id":"i","queue":"orders","lang":"php"},"attempts":0}',
+      '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"schema_version":null},"attempts":0}',
+      '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"schema_version":2},"attempts":0}',
+    ];
+    await client.rpush(keys.ready, ...poison);
+    await client.rpush(keys.notify, ...poison.map(() => "1"));
+
+    const handled: string[] = [];
+    const errors: unknown[] = [];
+    const reportedEnvelopes: unknown[] = [];
+    const consumer = new RedisConsumer(
+      asClient(client),
+      name,
+      { [URN]: (_envelope, raw) => { handled.push(raw); } },
+      {
+        layout: "zset",
+        blockTimeout: 0,
+        ...(deadLetterQueue === null ? { deadLetterQueue: null } : {}),
+        onError: (error, envelope) => {
+          errors.push(error);
+          reportedEnvelopes.push(envelope);
+        },
+      },
+    );
+    for (let i = 0; i < poison.length; i++) assert.equal(await consumer.poll(), true);
+
+    assert.deepEqual(handled, [], "the handler is never called");
+    assert.equal(errors.length, poison.length);
+    // the diagnosis is the legacy layout's: a non-conformant envelope (decoded body reported), not "undecodable"
+    for (const error of errors) assert.match((error as Error).message, /non-conformant BabelQueue envelope/);
+    for (const reported of reportedEnvelopes) assert.equal((reported as { job?: string }).job, URN);
+    // poison reaches the DLQ even with the dead-letter list disabled (reason: "poison", raw bytes kept)
+    const dlq = await client.lrange(`${name}.dlq`, 0, -1);
+    assert.equal(dlq.length, poison.length);
+    poison.forEach((body, i) => assertPoisonRecord(dlq[i]!, body, name));
+    assert.equal(await client.zcard(keys.reserved), 0, "no residue in :reserved");
+    assert.equal(await client.llen(keys.ready), 0);
+    await client.del(`${name}.dlq`);
+  }
+});
+
 live("zset: a late dead-letter after the reservation was recovered does not duplicate the message", async (client, name) => {
   const clock = { now: 1000 };
   const keys = zsetKeys(name);
