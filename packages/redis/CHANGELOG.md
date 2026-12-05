@@ -9,6 +9,34 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Changed
+- **Zset layout: the default dead-letter queue moved from the bare list `<queue>.dlq` to `queues:<queue>.dlq`**, and every
+  record also pushes one token onto `queues:<queue>.dlq:notify` (ADR-0043: the DLQ is an
+  ordinary queue named `<queue>.dlq`, written with the layout of the queue it belongs to; Go, Python, PHP, Laravel, .NET and
+  Rust already did this). It applies to every reason (exhausted, unknown URN, poison, including the poison record that is
+  written when `deadLetterQueue: null`). The key honours `keyPrefix` (`<keyPrefix><queue>.dlq`). A worker or redrive
+  run pointed at the DLQ queue `<queue>.dlq` through the zset layout now sees these records. **The legacy `:processing`
+  layout is unchanged** (bare `<queue>.dlq`, no notify list). The wire envelope is unchanged (`schema_version` stays 1).
+  The next release is a MINOR.
+- `deadLetterQueue` keeps its meaning: a string is a **raw Redis key** used as given in both layouts (no prefix, no
+  `:notify` token); unset selects the default DLQ above; `null` still disables the dead-letter of exhausted / unknown-URN
+  messages and sends poison to the default DLQ. `RedisQueue` gains `deadLetterTarget` / `poisonDeadLetterTarget`
+  (`{ key, notifyKey }`, exported `DeadLetterTarget`) with the keys actually written; `deadLetterKey` /
+  `poisonDeadLetterKey` and the observer's `deadLetterQueue` still report the DLQ **name** (`<queue>.dlq`). In the zset
+  layout these two fields are therefore no longer the Redis key that is written (in 1.7.1 they were); to read the DLQ
+  use `deadLetterTarget.key` / `poisonDeadLetterTarget.key` (`queues:<queue>.dlq`). The
+  `zsetDeadLetter` / `zsetDeadLetterPoison` scripts take an optional third key (the notify list).
+- Vendored conformance 1.12.0 re-synced: the new `redis_layout.dlq_key` (zset) and `legacy_dlq_key` blocks pass; the
+  runner asserts `dlq_count`, `dlq_notify_count` and `other_layout_dlq_count` per layout and drives `dead_letter`
+  with `reason: "failed" | "poison"`.
+
+### Migration
+- Records an earlier version wrote in the zset layout sit in the bare `<queue>.dlq` list and are not moved. Move them once,
+  e.g. repeat `LMOVE <queue>.dlq queues:<queue>.dlq LEFT RIGHT` (Redis >= 6.2) until it returns nil, plus one
+  `RPUSH queues:<queue>.dlq:notify 1` per moved record if a worker blocks on the notify list; or redrive from the bare
+  key. Until moved they are invisible to tools that read the new key. To keep the old key explicitly, pass
+  `deadLetterQueue: "<queue>.dlq"` (raw key, no notify token).
+
 ## [1.7.1] - 2026-12-05
 
 ### Fixed

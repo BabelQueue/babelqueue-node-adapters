@@ -289,26 +289,29 @@ redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
 return 1
 `,
   /**
-   * KEYS=[q:reserved, dlq] ARGV=[member, body]. Terminal-failure dead-letter, gated on the ZREM like
+   * KEYS=[q:reserved, dlq, dlq:notify?] ARGV=[member, body]. Terminal-failure dead-letter, gated on the ZREM like
    * the legacy scripts: a late dead-letter whose reservation was already recovered (back on `<q>`)
    * writes nothing, so the body is never both ready and dead-lettered. A poison reservation uses
-   * `zsetDeadLetterPoison` instead (unconditional, as the contract requires).
+   * `zsetDeadLetterPoison` instead (unconditional, as the contract requires). The optional third key is the
+   * DLQ's `:notify` list (ADR-0043): one token per record, like every zset push.
    */
   zsetDeadLetter: `
 if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
   redis.call('RPUSH', KEYS[2], ARGV[2])
+  if KEYS[3] then redis.call('RPUSH', KEYS[3], '1') end
   return 1
 end
 return 0
 `,
   /**
-   * KEYS=[q:reserved, dlq] ARGV=[member, body]. The poison dead-letter (broker-bindings section 1.1):
+   * KEYS=[q:reserved, dlq, dlq:notify?] ARGV=[member, body]. The poison dead-letter (broker-bindings section 1.1):
    * the SDK MUST write the message to the DLQ and `ZREM` it, unconditionally. Two byte-equal poison
    * bodies reserved together share one `:reserved` member, so a `ZREM` gate would drop the second
    * copy without ever writing it.
    */
   zsetDeadLetterPoison: `
 redis.call('RPUSH', KEYS[2], ARGV[2])
+if KEYS[3] then redis.call('RPUSH', KEYS[3], '1') end
 redis.call('ZREM', KEYS[1], ARGV[1])
 return 1
 `,
@@ -336,14 +339,27 @@ export interface RedisQueueOptions {
   /** Suffix for the legacy reservation list (default `":processing"`). */
   processingSuffix?: string;
   /**
-   * The dead-letter list (default `<queue>.dlq`). `null` disables the dead-letter of an **exhausted** message and of
-   * an **unknown URN** only (they are dropped; `on_unknown_urn: dead_letter` degrades to `delete`). A **poison** body
-   * is still dead-lettered as the ADR-0035 record in every configuration (broker-bindings §1.1, ADR-0037 decision 5):
-   * to the configured name, and with `null` to the default `<queue>.dlq`.
+   * The dead-letter list. Left unset it is the default DLQ, an ordinary queue named `<queue>.dlq` written with the
+   * queue's layout (ADR-0043): legacy the bare list `<queue>.dlq`; zset the ready list `<keyPrefix><queue>.dlq`
+   * (default `queues:<queue>.dlq`) plus one token on `<keyPrefix><queue>.dlq:notify` per record. A string is a **raw
+   * Redis key**, used as given in both layouts (no prefix, no `:notify` token). `null` disables the dead-letter of an
+   * **exhausted** message and of an **unknown URN** only (they are dropped; `on_unknown_urn: dead_letter` degrades to
+   * `delete`). A **poison** body is still dead-lettered as the ADR-0035 record in every configuration
+   * (broker-bindings §1.1, ADR-0037 decision 5): to the configured key, and with `null` to the default DLQ above.
    */
   deadLetterQueue?: string | null;
   /** Receives the "reservation expired" warning (default `console.warn`). */
   onWarn?: (message: string) => void;
+}
+
+/**
+ * The Redis keys a dead-letter writes: the DLQ list and, in the zset layout's default DLQ, its `:notify` list
+ * (one token per record, ADR-0043). `notifyKey` is `null` in the legacy layout and for a raw key given as
+ * `deadLetterQueue`.
+ */
+export interface DeadLetterTarget {
+  key: string;
+  notifyKey: string | null;
 }
 
 /** A legacy reservation: the raw body plus the 32-hex token of its deadline member. */
@@ -436,9 +452,21 @@ export class RedisQueue {
   readonly layout: RedisLayout;
   readonly retryAfter: number | null;
   readonly migrationBatchSize: number;
+  /**
+   * The DLQ **name** as configured (`<queue>.dlq` by default, or the raw key given), `null` = disabled; what the observer
+   * is told. In the zset layout this is NOT the Redis key written (that is `queues:<queue>.dlq`): inspect or read the DLQ
+   * through {@link deadLetterTarget}`.key`.
+   */
   readonly deadLetterKey: string | null;
-  /** Where a poison record goes: the configured dead-letter list, or `<queue>.dlq` when it is `null` (ADR-0037 decision 5). */
+  /**
+   * The DLQ name a poison record goes to: the configured one, or `<queue>.dlq` when it is `null` (ADR-0037 decision 5).
+   * Like {@link deadLetterKey} it is a name, not the zset Redis key; use {@link poisonDeadLetterTarget}`.key` to read it.
+   */
   readonly poisonDeadLetterKey: string;
+  /** The Redis keys written for a dead-letter (`null` = disabled), see {@link DeadLetterTarget}. */
+  readonly deadLetterTarget: DeadLetterTarget | null;
+  /** The Redis keys written for a poison record (always set, ADR-0037 decision 5). */
+  readonly poisonDeadLetterTarget: DeadLetterTarget;
   /** The zset keys (zset layout) — also usable to inspect the legacy ready list via `ready`. */
   readonly keys: ZsetKeys;
   readonly processingKey: string;
@@ -464,6 +492,15 @@ export class RedisQueue {
     this.deadLetterKey = options.deadLetterQueue === undefined ? `${queue}.dlq` : options.deadLetterQueue;
     this.poisonDeadLetterKey = this.deadLetterKey ?? `${queue}.dlq`;
     this.keys = this.layout === "zset" ? zsetKeys(queue, options.keyPrefix) : { ready: queue, delayed: "", reserved: "", notify: "" };
+    // ADR-0043: the default DLQ is a queue written with the layout; a configured string is a raw key, used as given.
+    const defaultTarget = (): DeadLetterTarget => {
+      if (this.layout !== "zset") return { key: `${queue}.dlq`, notifyKey: null };
+      const dlq = zsetKeys(`${queue}.dlq`, options.keyPrefix);
+      return { key: dlq.ready, notifyKey: dlq.notify };
+    };
+    const configured = options.deadLetterQueue;
+    this.deadLetterTarget = configured === null ? null : typeof configured === "string" ? { key: configured, notifyKey: null } : defaultTarget();
+    this.poisonDeadLetterTarget = this.deadLetterTarget ?? defaultTarget();
     this.processingKey = queue + (options.processingSuffix ?? ":processing");
     this.deadlinesKey = `${this.processingKey}:deadlines`;
   }
@@ -638,18 +675,20 @@ export class RedisQueue {
   /**
    * Write `body` (default: `raw`) to the dead-letter list and settle the reservation. With the dead-letter list
    * disabled (`deadLetterQueue: null`) the message is acknowledged and dropped — except a `poison` record, which is
-   * always written, to `<queue>.dlq` (broker-bindings §1.1, ADR-0037 decision 5).
+   * always written, to the default DLQ (broker-bindings §1.1, ADR-0037 decision 5, ADR-0043).
    */
   async deadLetter(reservation: Reservation, body?: string, poison = false): Promise<boolean> {
     const payload = body ?? reservation.raw;
-    const deadLetterKey = poison ? this.poisonDeadLetterKey : this.deadLetterKey;
-    if (deadLetterKey === null) return this.ack(reservation);
+    const target = poison ? this.poisonDeadLetterTarget : this.deadLetterTarget;
+    if (target === null) return this.ack(reservation);
+    const deadLetterKey = target.key;
+    const dlqKeys = target.notifyKey === null ? [deadLetterKey] : [deadLetterKey, target.notifyKey];
     if (reservation.layout === "zset" && reservation.poison === true) {
       // Poison (section 1.1): always write to the DLQ and ZREM, even when a byte-equal twin already
       // removed the shared `:reserved` member.
       await this.run(
         LUA.zsetDeadLetterPoison,
-        [this.keys.reserved, deadLetterKey],
+        [this.keys.reserved, ...dlqKeys],
         [zsetMember(reservation), payload],
       );
       return true;
@@ -657,7 +696,7 @@ export class RedisQueue {
     if (reservation.layout === "zset") {
       const settled = await this.run(
         LUA.zsetDeadLetter,
-        [this.keys.reserved, deadLetterKey],
+        [this.keys.reserved, ...dlqKeys],
         [zsetMember(reservation), payload],
       );
       if (Number(settled) === 1) return true;

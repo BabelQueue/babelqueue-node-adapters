@@ -81,6 +81,8 @@ interface Expect extends State {
   reported_attempts?: number;
   ready_count?: number;
   dlq_count?: number;
+  dlq_notify_count?: number;
+  other_layout_dlq_count?: number;
   tokens_distinct?: boolean;
 }
 
@@ -93,6 +95,7 @@ interface Step {
   body?: string;
   as?: string;
   reservation?: ReservationRef;
+  reason?: "failed" | "poison";
   expect?: Expect;
 }
 
@@ -279,7 +282,8 @@ class Harness {
         await this.queue.ack(this.reservationOf(step.reservation as ReservationRef));
         break;
       case "dead_letter":
-        await this.queue.deadLetter(this.reservationOf(step.reservation as ReservationRef));
+        // `reason: "poison"` is the ADR-0035 poison dead-letter (the consumer's path for a `poison` reserve outcome).
+        await this.queue.deadLetter(this.reservationOf(step.reservation as ReservationRef), undefined, step.reason === "poison");
         break;
     }
     if (step.expect !== undefined) await this.verify(step.expect);
@@ -293,7 +297,19 @@ class Harness {
       assert.deepEqual(await this.client.lrange(readyKey, 0, -1), wanted, "ready list");
     }
     if (expect.ready_count !== undefined) assert.equal(await this.client.llen(readyKey), expect.ready_count, "ready_count");
-    if (expect.dlq_count !== undefined) assert.equal(await this.client.llen(`${this.name}.dlq`), expect.dlq_count, "dlq_count");
+    // The DLQ is an ordinary queue `<queue>.dlq`, written with the layout of its queue (ADR-0043): zset
+    // `queues:<queue>.dlq` (+ `:notify`), legacy the bare `<queue>.dlq` (no notify).
+    const zsetDlq = zsetKeys(`${this.name}.dlq`);
+    const dlqKey = layout === "zset" ? zsetDlq.ready : `${this.name}.dlq`;
+    const dlqNotifyKey = layout === "zset" ? zsetDlq.notify : `${this.name}.dlq:notify`;
+    const otherLayoutDlqKey = layout === "zset" ? `${this.name}.dlq` : zsetDlq.ready;
+    if (expect.dlq_count !== undefined) assert.equal(await this.client.llen(dlqKey), expect.dlq_count, "dlq_count");
+    if (expect.dlq_notify_count !== undefined) {
+      assert.equal(await this.client.llen(dlqNotifyKey), expect.dlq_notify_count, "dlq_notify_count");
+    }
+    if (expect.other_layout_dlq_count !== undefined) {
+      assert.equal(await this.client.llen(otherLayoutDlqKey), expect.other_layout_dlq_count, "other_layout_dlq_count");
+    }
     if (expect.notify !== undefined) assert.equal(await this.client.llen(this.keys.notify), expect.notify, "notify tokens");
     if (expect.processing !== undefined) {
       assert.deepEqual(await this.client.lrange(`${this.name}:processing`, 0, -1), expect.processing, "processing list");
