@@ -29,7 +29,7 @@
     "@types/node": "^22",
     "c8": "^12.0.0",
     "eslint": "^10.4.1",
-    "tsup": "^8",
+    "tsup": "^9",
     "tsx": "^4",
     "typescript": "^6.0",
     "typescript-eslint": "^8.72.2"
