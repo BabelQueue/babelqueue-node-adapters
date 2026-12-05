@@ -91,6 +91,7 @@ live("zset: an unacked reservation is recovered after retryAfter and delivered w
 
 live("zset: undecodable bodies and non-numeric attempts are dead-lettered with no :reserved residue", async (client, name) => {
   const keys = zsetKeys(name);
+  const dlqKey = zsetKeys(`${name}.dlq`).ready; // ADR-0043: the DLQ is a queue, written with the layout
   const poison = ["not-json", body(0).replace('"attempts":0', '"attempts":"3"'), "[1,2]", ""];
   await client.rpush(keys.ready, ...poison);
   await client.rpush(keys.notify, ...poison.map(() => "1"));
@@ -104,7 +105,7 @@ live("zset: undecodable bodies and non-numeric attempts are dead-lettered with n
   for (let i = 0; i < poison.length; i++) assert.equal(await consumer.poll(), true);
 
   assert.equal(errors.length, poison.length);
-  const dlq = await client.lrange(`${name}.dlq`, 0, -1);
+  const dlq = await client.lrange(dlqKey, 0, -1);
   assert.equal(dlq.length, poison.length);
   poison.forEach((body, i) => assertPoisonRecord(dlq[i]!, body, name));
   assert.equal(await client.zcard(keys.reserved), 0, "no residue in :reserved");
@@ -113,6 +114,7 @@ live("zset: undecodable bodies and non-numeric attempts are dead-lettered with n
 
 live("zset: bodies that cjson decodes but cannot re-encode are dead-lettered, never lost (A1)", async (client, name) => {
   const keys = zsetKeys(name);
+  const dlqKey = zsetKeys(`${name}.dlq`).ready; // ADR-0043: the DLQ is a queue, written with the layout
   // lua-cjson accepts these numbers on decode and throws on encode (encode_invalid_numbers is off)
   const poison = ['{"job":"x","attempts":1e999}', '{"job":"x","attempts":0,"data":{"n":-1e999}}'];
   await client.rpush(keys.ready, ...poison);
@@ -127,7 +129,7 @@ live("zset: bodies that cjson decodes but cannot re-encode are dead-lettered, ne
   for (let i = 0; i < poison.length; i++) assert.equal(await consumer.poll(), true);
 
   assert.equal(errors.length, poison.length);
-  const dlq = await client.lrange(`${name}.dlq`, 0, -1);
+  const dlq = await client.lrange(dlqKey, 0, -1);
   assert.equal(dlq.length, poison.length, "none lost");
   poison.forEach((body, i) => assertPoisonRecord(dlq[i]!, body, name)); // spliced: every original byte kept
   assert.equal(await client.zcard(keys.reserved), 0, "no residue in :reserved");
@@ -151,7 +153,7 @@ live("zset: two byte-equal poison bodies reserved together both reach the DLQ (s
 
   assert.equal(await a.deadLetter(first.reservation!), true);
   assert.equal(await b.deadLetter(second.reservation!), true, "the second copy is written even though its ZREM finds nothing");
-  assert.deepEqual(await client.lrange(`${name}.dlq`, 0, -1), twins, "neither copy is lost");
+  assert.deepEqual(await client.lrange(zsetKeys(`${name}.dlq`).ready, 0, -1), twins, "neither copy is lost");
   assert.equal(await client.zcard(keys.reserved), 0);
   assert.equal(await client.llen(keys.ready), 0);
 });
@@ -166,9 +168,57 @@ live("zset: the reserve script flags a non-JSON body as poison explicitly", asyn
   assert.equal(result.attempts, undefined);
 });
 
+live("zset: a body without meta or with a missing, null or unsupported schema_version is poison, never handled (error-handling section 7)", async (client, name) => {
+  for (const deadLetterQueue of [undefined, null] as const) {
+    const keys = zsetKeys(name);
+    const dlqKey = zsetKeys(`${name}.dlq`).ready; // ADR-0043: the DLQ is a queue, written with the layout
+    const poison = [
+      '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"attempts":0}',
+      '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"id":"i","queue":"orders","lang":"php"},"attempts":0}',
+      '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"schema_version":null},"attempts":0}',
+      '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"schema_version":2},"attempts":0}',
+    ];
+    await client.rpush(keys.ready, ...poison);
+    await client.rpush(keys.notify, ...poison.map(() => "1"));
+
+    const handled: string[] = [];
+    const errors: unknown[] = [];
+    const reportedEnvelopes: unknown[] = [];
+    const consumer = new RedisConsumer(
+      asClient(client),
+      name,
+      { [URN]: (_envelope, raw) => { handled.push(raw); } },
+      {
+        layout: "zset",
+        blockTimeout: 0,
+        ...(deadLetterQueue === null ? { deadLetterQueue: null } : {}),
+        onError: (error, envelope) => {
+          errors.push(error);
+          reportedEnvelopes.push(envelope);
+        },
+      },
+    );
+    for (let i = 0; i < poison.length; i++) assert.equal(await consumer.poll(), true);
+
+    assert.deepEqual(handled, [], "the handler is never called");
+    assert.equal(errors.length, poison.length);
+    // the diagnosis is the legacy layout's: a non-conformant envelope (decoded body reported), not "undecodable"
+    for (const error of errors) assert.match((error as Error).message, /non-conformant BabelQueue envelope/);
+    for (const reported of reportedEnvelopes) assert.equal((reported as { job?: string }).job, URN);
+    // poison reaches the DLQ even with the dead-letter list disabled (reason: "poison", raw bytes kept)
+    const dlq = await client.lrange(dlqKey, 0, -1);
+    assert.equal(dlq.length, poison.length);
+    poison.forEach((body, i) => assertPoisonRecord(dlq[i]!, body, name));
+    assert.equal(await client.zcard(keys.reserved), 0, "no residue in :reserved");
+    assert.equal(await client.llen(keys.ready), 0);
+    await client.del(dlqKey);
+  }
+});
+
 live("zset: a late dead-letter after the reservation was recovered does not duplicate the message", async (client, name) => {
   const clock = { now: 1000 };
   const keys = zsetKeys(name);
+  const dlqKey = zsetKeys(`${name}.dlq`).ready; // ADR-0043: the DLQ is a queue, written with the layout
   const first = pinned(client, name, clock, { layout: "zset", retryAfter: 10 });
   await first.push(body(0));
   const stale = await first.reserve();
@@ -181,9 +231,9 @@ live("zset: a late dead-letter after the reservation was recovered does not dupl
 
   // the first consumer, late, dead-letters its stale reservation: nothing may be written
   assert.equal(await first.deadLetter(stale.reservation!), false);
-  assert.equal(await client.llen(`${name}.dlq`), 0, "no duplicate in the DLQ");
+  assert.equal(await client.llen(dlqKey), 0, "no duplicate in the DLQ");
   assert.equal(await second.deadLetter(recovered.reservation!), true);
-  assert.deepEqual(await client.lrange(`${name}.dlq`, 0, -1), [recovered.raw]);
+  assert.deepEqual(await client.lrange(dlqKey, 0, -1), [recovered.raw]);
   assert.equal(await client.zcard(keys.reserved), 0);
 });
 
@@ -280,9 +330,10 @@ live("zset: a failing handler is released with attempts + 1 and dead-lettered at
 
   assert.deepEqual(attemptsSeen, [0, 1, 2]);
   const keys = zsetKeys(name);
-  assert.equal(await client.llen(`${name}.dlq`), 1);
+  const dlqKey = zsetKeys(`${name}.dlq`).ready; // ADR-0043: the DLQ is a queue, written with the layout
+  assert.equal(await client.llen(dlqKey), 1);
   // ADR-0036 decision 8: the third delivery (job.attempts 2) is written with the counted value 3.
-  const record = JSON.parse((await client.lindex(`${name}.dlq`, 0)) as string) as Envelope;
+  const record = JSON.parse((await client.lindex(dlqKey, 0)) as string) as Envelope;
   assert.equal(record.dead_letter?.reason, "failed");
   assert.equal(record.dead_letter?.attempts, 3);
   assert.equal(record.attempts, 3);
@@ -452,4 +503,71 @@ test("delayed operations are rejected on the legacy layout and for invalid delay
   await assert.rejects(RedisPublisher.create(client, "q", { layout: "zset" }).publish(URN, {}, { delay: -1 }), BabelQueueError);
   await assert.rejects(new RedisQueue(client, "q", {}).pushDelayed("x", 5), BabelQueueError);
   assert.equal(frameValue("x", {}), "x");
+});
+
+// --- ADR-0043: the default DLQ is an ordinary queue written with the queue's layout -------------------------------
+
+live("zset: a poison body lands in queues:<q>.dlq with one notify token; the bare <q>.dlq stays empty", async (client, name) => {
+  const keys = zsetKeys(name);
+  const dlq = zsetKeys(`${name}.dlq`);
+  await client.rpush(keys.ready, "not-json");
+  await client.rpush(keys.notify, "1");
+
+  const consumer = new RedisConsumer(asClient(client), name, {}, { layout: "zset", blockTimeout: 0, onError: () => undefined });
+  assert.equal(await consumer.poll(), true);
+
+  assert.equal(await client.llen(dlq.ready), 1, "queues:<q>.dlq");
+  assert.equal(await client.llen(dlq.notify), 1, "queues:<q>.dlq:notify");
+  assert.equal(await client.llen(`${name}.dlq`), 0, "the bare <q>.dlq is not written");
+  assert.equal(await client.llen(`${name}.dlq:notify`), 0);
+  assertPoisonRecord((await client.lindex(dlq.ready, 0)) as string, "not-json", name);
+  assert.equal(await client.zcard(keys.reserved), 0);
+});
+
+live("zset: the DLQ record is a normal queue entry: a consumer on <q>.dlq pops it through the notify token", async (client, name) => {
+  const dlqName = `${name}.dlq`;
+  await RedisPublisher.create(asClient(client), name, { layout: "zset" }).publish(URN, { order_id: 7 });
+  const failing: BabelHandlers = { [URN]: () => { throw new Error("boom"); } };
+  await new RedisConsumer(asClient(client), name, failing, { layout: "zset", blockTimeout: 1, maxTries: 1 }).poll();
+
+  const seen: string[] = [];
+  const dlqConsumer = new RedisConsumer(
+    asClient(client),
+    dlqName,
+    { [URN]: (envelope) => { seen.push(envelope.job); } },
+    { layout: "zset", blockTimeout: 1 },
+  );
+  assert.equal(await dlqConsumer.poll(), true);
+  assert.deepEqual(seen, [URN]);
+  await cleanup(client, dlqName);
+});
+
+live("zset: a configured deadLetterQueue string stays a raw key (no prefix, no notify token)", async (client, name) => {
+  const raw = `${name}.failed`;
+  const keys = zsetKeys(name);
+  await client.rpush(keys.ready, "not-json");
+  await client.rpush(keys.notify, "1");
+  const consumer = new RedisConsumer(asClient(client), name, {}, {
+    layout: "zset",
+    blockTimeout: 0,
+    deadLetterQueue: raw,
+    onError: () => undefined,
+  });
+  assert.equal(await consumer.poll(), true);
+  try {
+    assert.equal(await client.llen(raw), 1);
+    assert.equal(await client.llen(`${raw}:notify`), 0);
+    assert.equal(await client.llen(zsetKeys(`${name}.dlq`).ready), 0);
+  } finally {
+    await client.del(raw);
+  }
+});
+
+live("legacy: the default DLQ stays the bare <q>.dlq with no notify list", async (client, name) => {
+  await client.rpush(name, "not-json");
+  const consumer = new RedisConsumer(asClient(client), name, {}, { blockTimeout: 0, onError: () => undefined });
+  assert.equal(await consumer.poll(), true);
+  assert.equal(await client.llen(`${name}.dlq`), 1);
+  assert.equal(await client.llen(`${name}.dlq:notify`), 0);
+  assert.equal(await client.llen(zsetKeys(`${name}.dlq`).ready), 0);
 });

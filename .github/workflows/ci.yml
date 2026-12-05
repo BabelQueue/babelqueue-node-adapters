@@ -84,26 +84,32 @@ jobs:
     name: Conformance suite in sync
     runs-on: ubuntu-latest
     env:
-      BQ_CONFORMANCE_VERSION: 1.8.0
-      # sha256 of that release's fetch.sh: the script runs on the runner, so it is pinned rather than
-      # trusted from a mutable tag. Bump together with BQ_CONFORMANCE_VERSION.
+      # sha256 of fetch.sh: the script runs on the runner, so it is pinned rather than trusted from a mutable
+      # tag. Every pinned release so far ships the same fetch.sh; bump this if a newer release changes it.
       BQ_FETCH_SH_SHA256: 8bb6ba567b288fb0ac71a70fd17041b2503df119e01998d76fdad372570bf849
     steps:
       - uses: actions/checkout@v7
-      - name: Verify vendored conformance matches the pinned release asset
+      - name: Verify each vendored conformance copy matches its pinned release asset
         # @babelqueue/sqs, @babelqueue/azure-service-bus, @babelqueue/pulsar, @babelqueue/kafka,
         # @babelqueue/artemis, @babelqueue/redis, @babelqueue/rabbitmq and @babelqueue/bullmq each vendor the conformance
-        # suite (for their binding tests); guard every copy against drift.
+        # suite (for their binding tests); guard every copy against drift. The pin is per package: each
+        # package's own test/conformance/CONFORMANCE_VERSION names the release its copy is compared with, so a
+        # package can move to a newer conformance release without dragging the others along.
         run: |
-          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/fetch.sh" \
-            "https://raw.githubusercontent.com/BabelQueue/conformance/v${BQ_CONFORMANCE_VERSION}/fetch.sh"
-          echo "${BQ_FETCH_SH_SHA256}  $RUNNER_TEMP/fetch.sh" | sha256sum -c -
-          # Download + verify the release asset once, then compare every vendored copy with it
-          # (what `fetch.sh --check` does per copy, minus the repeated download). LICENSE is not vendored.
-          bash "$RUNNER_TEMP/fetch.sh" "$BQ_CONFORMANCE_VERSION" "$RUNNER_TEMP/conformance"
+          set -euo pipefail
           for pkg in sqs azure-service-bus pulsar kafka artemis redis rabbitmq bullmq; do
-            diff -r -x LICENSE "$RUNNER_TEMP/conformance" "packages/$pkg/test/conformance"
-            echo "in sync: packages/$pkg/test/conformance (conformance $BQ_CONFORMANCE_VERSION)"
+            version="$(tr -d '[:space:]' < "packages/$pkg/test/conformance/CONFORMANCE_VERSION")"
+            fetched="$RUNNER_TEMP/conformance-$version"
+            if [ ! -d "$fetched" ]; then
+              curl --fail --silent --show-error --location --output "$RUNNER_TEMP/fetch-$version.sh" \
+                "https://raw.githubusercontent.com/BabelQueue/conformance/v${version}/fetch.sh"
+              echo "${BQ_FETCH_SH_SHA256}  $RUNNER_TEMP/fetch-$version.sh" | sha256sum -c -
+              # Download + verify each release asset once, then compare every vendored copy pinned to it with it
+              # (what `fetch.sh --check` does per copy, minus the repeated download). LICENSE is not vendored.
+              bash "$RUNNER_TEMP/fetch-$version.sh" "$version" "$fetched"
+            fi
+            diff -r -x LICENSE "$fetched" "packages/$pkg/test/conformance"
+            echo "in sync: packages/$pkg/test/conformance (conformance $version)"
           done
 
   redis:

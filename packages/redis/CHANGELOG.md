@@ -7,7 +7,45 @@ this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 The envelope wire format is versioned separately by `meta.schema_version`
 (currently **1**) — see the contract at [babelqueue.com](https://babelqueue.com).
 
-## [Unreleased]
+## [1.8.0] - 2026-12-05
+
+### Changed
+- **Zset layout: the default dead-letter queue moved from the bare list `<queue>.dlq` to `queues:<queue>.dlq`**, and every
+  record also pushes one token onto `queues:<queue>.dlq:notify` (ADR-0043: the DLQ is an
+  ordinary queue named `<queue>.dlq`, written with the layout of the queue it belongs to; Go, Python, PHP, Laravel, .NET and
+  Rust already did this). It applies to every reason (exhausted, unknown URN, poison, including the poison record that is
+  written when `deadLetterQueue: null`). The key honours `keyPrefix` (`<keyPrefix><queue>.dlq`). A worker or redrive
+  run pointed at the DLQ queue `<queue>.dlq` through the zset layout now sees these records. **The legacy `:processing`
+  layout is unchanged** (bare `<queue>.dlq`, no notify list). The wire envelope is unchanged (`schema_version` stays 1).
+- `deadLetterQueue` keeps its meaning: a string is a **raw Redis key** used as given in both layouts (no prefix, no
+  `:notify` token); unset selects the default DLQ above; `null` still disables the dead-letter of exhausted / unknown-URN
+  messages and sends poison to the default DLQ. `RedisQueue` gains `deadLetterTarget` / `poisonDeadLetterTarget`
+  (`{ key, notifyKey }`, exported `DeadLetterTarget`) with the keys actually written; `deadLetterKey` /
+  `poisonDeadLetterKey` and the observer's `deadLetterQueue` still report the DLQ **name** (`<queue>.dlq`). In the zset
+  layout these two fields are therefore no longer the Redis key that is written (in 1.7.0 they were); to read the DLQ
+  use `deadLetterTarget.key` / `poisonDeadLetterTarget.key` (`queues:<queue>.dlq`). The
+  `zsetDeadLetter` / `zsetDeadLetterPoison` scripts take an optional third key (the notify list).
+- Vendored conformance 1.12.0 re-synced: the new `redis_layout.dlq_key` (zset) and `legacy_dlq_key` blocks pass; the
+  runner asserts `dlq_count`, `dlq_notify_count` and `other_layout_dlq_count` per layout and drives `dead_letter`
+  with `reason: "failed" | "poison"`.
+- Vendored conformance suite 1.8.0 -> 1.12.0. The CI `conformance` job now compares each package's vendored copy with the
+  release named by its own `test/conformance/CONFORMANCE_VERSION`.
+
+### Migration
+- Records an earlier version wrote in the zset layout sit in the bare `<queue>.dlq` list and are not moved. Move them once,
+  e.g. repeat `LMOVE <queue>.dlq queues:<queue>.dlq LEFT RIGHT` (Redis >= 6.2) until it returns nil, plus one
+  `RPUSH queues:<queue>.dlq:notify 1` per moved record if a worker blocks on the notify list; or redrive from the bare
+  key. Until moved they are invisible to tools that read the new key. To keep the old key explicitly, pass
+  `deadLetterQueue: "<queue>.dlq"` (raw key, no notify token).
+
+### Fixed
+- A zset-layout body without `meta`, or whose `meta.schema_version` is missing, `null` or not the supported `1`, is now
+  classified as poison by `RedisQueue.reserve()` (outcome `poison`, still moved to `:reserved` with `attempts + 1` by the
+  reserve script) instead of being reported as `delivered`. The consumer dead-letters it as a poison record
+  (`reason: "poison"`, original bytes kept) before any handler runs and regardless of the `deadLetterQueue` setting, per
+  `error-handling.md` section 7 and `message-envelope.md` section 8 rule 2. Conformance 1.12.0
+  (`redis_layout.reserve`: `schema-version-2-is-poison`, `schema-version-missing-is-poison`,
+  `schema-version-null-is-poison`, `meta-missing-is-poison`) passes. No wire or envelope change (`schema_version` stays 1).
 
 ## [1.7.0] - 2026-12-03
 

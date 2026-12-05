@@ -125,6 +125,39 @@ test("a non-conformant message is dead-lettered as an ADR-0035 poison record and
   assertPoisonRecord(dlq[0]!.args[2]!, "not-json", "orders");
 });
 
+test("legacy: a body without meta or with a missing, null or unsupported meta.schema_version is poison, never handled", async () => {
+  const bodies = [
+    '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"attempts":0}',
+    '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"id":"i","queue":"orders","lang":"php"},"attempts":0}',
+    '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"schema_version":null},"attempts":0}',
+    '{"job":"urn:babel:orders:created","trace_id":"t","data":{"order_id":1},"meta":{"schema_version":2},"attempts":0}',
+  ];
+  for (const deadLetterQueue of [undefined, null] as const) {
+    for (const body of bodies) {
+      const client = new FakeRedis();
+      const handled: string[] = [];
+      const errors: Error[] = [];
+      const consumer = new RedisConsumer(
+        client,
+        "orders",
+        { [URN]: (_envelope, raw) => { handled.push(raw); } },
+        { ...(deadLetterQueue === null ? { deadLetterQueue: null } : {}), onError: (e: unknown) => errors.push(e as Error) },
+      );
+
+      await consumer.handle(legacy(body));
+
+      assert.deepEqual(handled, [], body);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0]!.message, /non-conformant BabelQueue envelope/);
+      const dlq = client.called("legacyDeadLetter");
+      assert.equal(dlq.length, 1, body);
+      assert.equal(dlq[0]!.keys[2], "orders.dlq", "poison goes to <queue>.dlq even with the dead-letter list disabled");
+      assert.equal(dlq[0]!.args[1], body, "the reservation is released by its exact raw value");
+      assertPoisonRecord(dlq[0]!.args[2]!, body, "orders");
+    }
+  }
+});
+
 test("a strict JSON object that is not an envelope is spliced, every original byte kept", async () => {
   const client = new FakeRedis();
   const body = '{"data":{"n":9007199254740993,"big":1e400},"x":1}';
@@ -176,14 +209,14 @@ test("deadLetterQueue: null still dead-letters a poison body, to the default <qu
   assert.equal(client.called("legacyAck").length, 0, "settled by the dead-letter script, not a plain ack");
 });
 
-test("deadLetterQueue: null with a zset poison outcome writes the record to <queue>.dlq, unconditionally", async () => {
+test("deadLetterQueue: null with a zset poison outcome writes the record to queues:<queue>.dlq (+ notify), unconditionally", async () => {
   const client = new FakeRedis();
   client.zsetReserves.push(["[1,2]", "[1,2]", "1"]);
   await new RedisConsumer(client, "orders", {}, { layout: "zset", blockTimeout: 0, deadLetterQueue: null }).poll();
 
   const dlq = client.called("zsetDeadLetterPoison");
   assert.equal(dlq.length, 1);
-  assert.equal(dlq[0]!.keys[1], "orders.dlq");
+  assert.deepEqual(dlq[0]!.keys.slice(1), ["queues:orders.dlq", "queues:orders.dlq:notify"]);
   assertPoisonRecord(dlq[0]!.args[1]!, "[1,2]", "orders");
 });
 
@@ -425,15 +458,43 @@ test("zset reserve trusts the script's poison flag, and falls back to reserved =
   const client = new FakeRedis();
   const queue = new RedisQueue(client, "orders", { layout: "zset" });
   const a = '{"attempts":1e999}';
+  const ok = '{"attempts":1,"meta":{"schema_version":1}}';
   // the flag says poison even though reserved differs from the body ...
   client.zsetReserves.push([a, "other", "1"]);
   assert.equal((await queue.reserve()).outcome, "poison");
   // ... and a delivered flag wins even for identical strings
-  client.zsetReserves.push([a, a, "0"]);
+  client.zsetReserves.push([ok, ok, "0"]);
   assert.equal((await queue.reserve()).outcome, "delivered");
   // a two-element reply (older double) keeps the equality signal
   client.zsetReserves.push([a, a]);
   assert.equal((await queue.reserve()).outcome, "poison");
+});
+
+test("zset reserve: a body without meta or with a missing, null or unsupported meta.schema_version is poison (error-handling section 7)", async () => {
+  const bodies = [
+    '{"job":"urn:x","data":{},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":{"id":"i"},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":{"schema_version":null},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":{"schema_version":2},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":{"schema_version":"1"},"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":[],"attempts":0}',
+    '{"job":"urn:x","data":{},"meta":null,"attempts":0}',
+  ];
+  for (const body of bodies) {
+    const client = new FakeRedis();
+    const queue = new RedisQueue(client, "orders", { layout: "zset" });
+    client.zsetReserves.push([body, body.replace('"attempts":0', '"attempts":1'), "0"]);
+    const result = await queue.reserve();
+    assert.equal(result.outcome, "poison", body);
+    assert.equal(result.raw, body);
+    assert.equal(result.attempts, 1, "attempts is still bumped, as the script moved the member");
+    assert.equal((result.reservation as { poison?: boolean }).poison, true, body);
+  }
+  const client = new FakeRedis();
+  const queue = new RedisQueue(client, "orders", { layout: "zset" });
+  const ok = '{"job":"urn:x","data":{},"meta":{"schema_version":1},"attempts":0}';
+  client.zsetReserves.push([ok, ok.replace('"attempts":0', '"attempts":1'), "0"]);
+  assert.equal((await queue.reserve()).outcome, "delivered");
 });
 
 test("a zset dead-letter whose reservation was already recovered writes nothing and warns", async () => {
@@ -471,7 +532,7 @@ test("a terminal-failure dead-letter of a non-poison reservation keeps the ZREM 
   const client = new FakeRedis();
   client.gateReply = 0;
   const queue = new RedisQueue(client, "orders", { layout: "zset", onWarn: () => undefined });
-  client.zsetReserves.push(['{"attempts":1}', '{"attempts":2}', "0"]);
+  client.zsetReserves.push(['{"attempts":1,"meta":{"schema_version":1}}', '{"attempts":2,"meta":{"schema_version":1}}', "0"]);
   const delivered = await queue.reserve();
   assert.equal(delivered.outcome, "delivered");
   assert.equal(await queue.deadLetter(delivered.reservation!), false);
@@ -654,4 +715,37 @@ test("publishEnvelope honours delay on the zset layout and rejects it on legacy,
   assert.equal(zset.zadded[0]!.key, "queues:orders:delayed");
   assert.equal((EnvelopeCodec.decode(zset.zadded[0]!.member) as Envelope).meta.id, built.meta.id);
   await assert.rejects(RedisPublisher.create(new FakeRedis(), "orders").publishEnvelope(built, { delay: 30 }), /zset/);
+});
+
+// --- ADR-0043: the default DLQ is a queue written with the layout ---------------------------------------------
+
+test("default DLQ keys: zset queues:<q>.dlq + :notify (key prefix honoured), legacy the bare <q>.dlq without notify", () => {
+  const zset = new RedisQueue(new FakeRedis(), "orders", { layout: "zset" });
+  assert.deepEqual(zset.deadLetterTarget, { key: "queues:orders.dlq", notifyKey: "queues:orders.dlq:notify" });
+  assert.deepEqual(zset.poisonDeadLetterTarget, zset.deadLetterTarget);
+  assert.equal(zset.deadLetterKey, "orders.dlq", "the observer still sees the DLQ queue name");
+  const prefixed = new RedisQueue(new FakeRedis(), "orders", { layout: "zset", keyPrefix: "app:" });
+  assert.deepEqual(prefixed.deadLetterTarget, { key: "app:orders.dlq", notifyKey: "app:orders.dlq:notify" });
+  const legacyQueue = new RedisQueue(new FakeRedis(), "orders", {});
+  assert.deepEqual(legacyQueue.deadLetterTarget, { key: "orders.dlq", notifyKey: null });
+});
+
+test("a configured deadLetterQueue string is a raw key in both layouts: no prefix, no notify; null keeps the poison default", () => {
+  for (const layout of ["legacy", "zset"] as const) {
+    const custom = new RedisQueue(new FakeRedis(), "orders", { layout, deadLetterQueue: "orders.failed" });
+    assert.deepEqual(custom.deadLetterTarget, { key: "orders.failed", notifyKey: null });
+    assert.deepEqual(custom.poisonDeadLetterTarget, { key: "orders.failed", notifyKey: null });
+    const disabled = new RedisQueue(new FakeRedis(), "orders", { layout, deadLetterQueue: null });
+    assert.equal(disabled.deadLetterTarget, null);
+    assert.deepEqual(disabled.poisonDeadLetterTarget, new RedisQueue(new FakeRedis(), "orders", { layout }).deadLetterTarget);
+  }
+});
+
+test("a zset exhausted message is dead-lettered to queues:<q>.dlq with the notify key", async () => {
+  const client = new FakeRedis();
+  const queue = new RedisQueue(client, "orders", { layout: "zset" });
+  await queue.deadLetter({ layout: "zset", raw: "x", reserved: "x" } as unknown as Reservation, "x");
+  const call = client.called("zsetDeadLetter");
+  assert.equal(call.length, 1);
+  assert.deepEqual(call[0]!.keys, ["queues:orders:reserved", "queues:orders.dlq", "queues:orders.dlq:notify"]);
 });

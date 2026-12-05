@@ -90,14 +90,19 @@ const consumer = new RedisConsumer(client, "orders", handlers, {
   `retryAfter` is `null`), to the end of the ready list. A recovery counts as an attempt.
 - Reserve is one Lua script: it increments `attempts` in the stored reservation, while the handler
   still sees the body you published. A body that is not JSON, or whose `attempts` is not a number
-  (poison), is dead-lettered to `<queue>.dlq` and removed from `:reserved`.
+  (poison), is dead-lettered to the default DLQ (`queues:<queue>.dlq` + one `queues:<queue>.dlq:notify` token) and
+  removed from `:reserved`.
 - A release is one Lua script (`ZREM :reserved` + `ZADD :delayed`) that raises `attempts` by one and
   preserves every other key. Integers above 2^53 lose precision in that rewrite (`JSON.parse`).
 - **`deadLetterQueue: null`** disables the dead-letter of an **exhausted** message and of an **unknown URN**
   only (they are dropped; `unknownUrn: "dead_letter"` degrades to `delete`). A **poison** body (not JSON, not a
   valid envelope, not valid UTF-8, a non-numeric `attempts`) is still dead-lettered as the ADR-0035 record in
-  every configuration (ADR-0037 decision 5): to the configured `deadLetterQueue` name, and with `null` to the
-  default `<queue>.dlq`.
+  every configuration (ADR-0037 decision 5): to the configured `deadLetterQueue` key, and with `null` to the
+  default DLQ.
+- **The default DLQ** (ADR-0043) is an ordinary queue named `<queue>.dlq`, written with the layout: zset
+  `<keyPrefix><queue>.dlq` (`queues:<queue>.dlq`) plus a `<keyPrefix><queue>.dlq:notify` token per record; legacy the bare
+  `<queue>.dlq` (no notify list). A `deadLetterQueue` string is a raw Redis key, used as given in both layouts.
+  Upgrading from <= 1.7.1 in the zset layout: records already in the bare `<queue>.dlq` are not moved (see the CHANGELOG).
 - Cluster hash tags are the operator's responsibility (pass them in the queue name).
 - The handler timeout SHOULD be shorter than `retryAfter`, otherwise a slow handler is redelivered
   while still running. A negative `retryAfter` is rejected with a `BabelQueueError`.
@@ -122,7 +127,7 @@ a "reservation expired" warning. Tokens come from `crypto.randomBytes`.
 | reserve | legacy: `LMOVE <queue> <queue>:processing LEFT RIGHT` + deadline; zset: the Laravel reserve script |
 | ack | legacy: `ZREM` deadline, then `LREM <queue>:processing 1 <element>`; zset: `ZREM :reserved` |
 | retry | give back with `attempts + 1` (the body owns the count) |
-| dead-letter | `RPUSH <queue>.dlq` + `dead_letter` block |
+| dead-letter | `RPUSH <queue>.dlq` (zset: `RPUSH queues:<queue>.dlq` + `queues:<queue>.dlq:notify`) + `dead_letter` block |
 
 The envelope is unchanged (`schema_version` stays `1`). The unit suite uses a fake client; the Lua
 scripts and the conformance `redis_layout` cases are exercised against a real Redis
