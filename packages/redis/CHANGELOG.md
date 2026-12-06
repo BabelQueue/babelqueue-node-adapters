@@ -20,6 +20,27 @@ The envelope wire format is versioned separately by `meta.schema_version`
   `deadLetterObserver` is not called); an explicit `unknownUrn: "delete"`, `"release"`, a retry below `maxTries` and a
   poison body (always dead-lettered) do not warn. `TerminalDropReason` is exported. No wire or envelope change
   (`schema_version` stays 1).
+- **A retry below `maxTries` is no longer immediate on the legacy layout.** A failing handler (or an unknown URN under
+  `unknownUrn: "fail"`) used to be pushed straight back on the ready list with `attempts + 1`, so a transient failure
+  could burn every try within milliseconds. The legacy layout has no delayed set, so the retry is now **held**: one
+  gated script (`legacyRearm`) removes the live reservation, appends the body with `attempts + 1` to `<queue>:processing`
+  under a fresh `<token>:<body>` deadline member scored `floor(now) + ceil(delay)` (broker-bindings §1.7 format), and the
+  ordinary sweep returns it to `<queue>` when the deadline passes. The delay is, in order of precedence: the new
+  `releaseDelay` option (a number, or a function of the delivered `attempts` — 0 on the first delivery, the same argument as
+  `@babelqueue/sqs`'s `releaseDelay`); the retry backoff `d(n) = min(retryBackoffMax, retryBackoff *
+  retryBackoffMultiplier^(n-1))` (new `retryBackoff*` / `retryJitter` options, ADR-0034 section 9); then `retryAfter`
+  (default 90 s), the wait a failed legacy message had before `maxTries` existed, as in the Java and .NET Redis
+  consumers. The delay is the **first of these that is greater than 0** (broker-bindings §1.7): a step that is 0, negative,
+  unset or throws (a throwing `releaseDelay` function is reported to `onError`) is skipped, so `releaseDelay: 0` falls
+  through to the backoff and then to `retryAfter`; it does not switch the delay off. Only with `retryAfter` null or 0 and no
+  positive delay from the first two steps is the retry immediate (counted, straight back on the ready list): there is no
+  positive wait to hold it for. **Behaviour change:** with the defaults each retry now waits `retryAfter` (the
+  three deliveries of `maxTries: 3` take about three minutes instead of milliseconds); to retry at once set
+  `retryAfter: null` (or `0`). The re-arm keeps the reservation's token (the deadline member `<token>:<raw>` becomes
+  `<token>:<raw'>`, §1.7).
+  The zset layout keeps its immediate retry unless `releaseDelay` or a backoff is set (then it is released to `:delayed`
+  by that delay). An explicit `unknownUrn: "release"` stays immediate; the retry at the cap is unchanged (DLQ, or the
+  logged terminal drop). `RedisQueue.rearm` and the `legacyRearm` script are new.
 - Vendored conformance bumped to 1.13.0; the runner implements the new `terminal` op and `expect.logged` and passes
   `redis_layout.dlq_disabled` (zset) and `legacy_dlq_disabled` (legacy), six cases against a live Redis. Until the
   conformance 1.13.0 release is tagged, CI's `fetch.sh --check` for this package cannot download its asset.

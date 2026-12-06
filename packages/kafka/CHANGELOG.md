@@ -19,6 +19,17 @@ The envelope wire format is versioned separately by `meta.schema_version`
   dropped (below), and the offset is committed. The counter resets on restart (a record cannot loop within one
   process); a record with `bq-attempts` already at `maxTries - 1` is therefore settled on its first delivery here.
   `onError` still receives the `UnknownUrnError` on every delivery.
+- **A failing handler with no retry tiers is redelivered in place, bounded by `maxTries` (ADR-0044; broker-bindings §6.5).**
+  With no `retryTopics` tiers and no DLQ topic the consumer threw a `BabelQueueError` ("per-record retry requires retry
+  topics and/or a DLQ") and never committed, so the record was redelivered without end; with a DLQ but no tiers it wrote
+  the record to `<topic>.dlq` on the **first** failure. Both now behave like an unknown URN under `fail`: the handler's
+  error is rethrown without a commit (`onError` still receives it on every delivery) until `maxTries` (default 3)
+  deliveries have been counted per topic/partition/offset in this process, on top of the attempts the record carries.
+  At the cap the offset is committed and the record is dead-lettered to `<topic>.dlq` (`reason: "failed"`) or, with no
+  DLQ, dropped with one `reason=exhausted` warning through `onWarn`. Nothing is republished. The counter resets on
+  restart. **Behaviour change:** a transient handler failure on a no-tier topology with a DLQ is no longer dead-lettered
+  immediately. A delay or `release` (`unknownUrn: "release"`) with no tiers still raises. Topologies with tiers are
+  unchanged.
 - **A lone surrogate escape is poison (ADR-0045).** The consumer decides poison with its own `envelope-shape.ts`
   scanner, which did not know the rule, so a body with an unpaired `\uXXXX` surrogate escape in any string (a member
   name included) was handed to the handler (and, with `@babelqueue/core` >= 1.16, as an envelope stripped of its data).

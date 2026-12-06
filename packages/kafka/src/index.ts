@@ -560,9 +560,10 @@ export interface KafkaConsumerOptions {
   /** The retry/DLQ topology; enables per-record retry, delay, and dead-lettering. */
   retryTopics?: RetryTopics;
   /**
-   * Attempts before terminal dead-lettering (default 3). It also bounds an unknown URN under `fail`: the record is
-   * redelivered (not committed) until this many deliveries have been counted, then dead-lettered or, with no DLQ,
-   * committed and dropped with a warning (ADR-0044).
+   * Attempts before terminal dead-lettering (default 3). It also bounds the in-place redelivery (offset not committed,
+   * counted per offset in this process): of an unknown URN under `fail`, and of a failing handler when there are no
+   * retry tiers (with or without a DLQ). At the cap the record is dead-lettered or, with no DLQ, committed and dropped
+   * with a warning (`reason=unknown_urn` / `exhausted`, ADR-0044). A delay or `release` with no tiers still raises.
    */
   maxTries?: number;
   /** Strategy for a URN with no handler (default `fail`). */
@@ -708,8 +709,8 @@ export class KafkaConsumer {
   private readonly maxTries: number;
   private readonly unknownUrn: string;
   private readonly warn: (message: string) => void;
-  /** Deliveries of an unknown-URN record this process has seen under `fail`, keyed by topic/partition/offset. */
-  private readonly unknownUrnDeliveries = new Map<string, number>();
+  /** Deliveries of a record this process has redelivered in place (unknown URN under `fail`, or a failing handler with no retry tiers), keyed by topic/partition/offset. */
+  private readonly redeliveries = new Map<string, number>();
 
   constructor(
     private readonly consumer: KafkaConsumerClient,
@@ -816,15 +817,13 @@ export class KafkaConsumer {
         // At the cap the record goes to the DLQ or, with none, is dropped with a warning, and the offset is committed
         // so the partition is never stuck on it.
         const error = new UnknownUrnError(urn);
-        const key = `${payload.topic}:${payload.partition}:${payload.message.offset}`;
-        const seen = (this.unknownUrnDeliveries.get(key) ?? 0) + 1;
-        const counted = (typeof envelope.attempts === "number" ? envelope.attempts : 0) + seen;
+        const { key, seen, counted } = this.countDelivery(payload, envelope);
         if (counted < this.maxTries) {
           this.rememberDelivery(key, seen);
           this.report(error, envelope, payload);
           throw error;
         }
-        this.unknownUrnDeliveries.delete(key);
+        this.redeliveries.delete(key);
         try {
           await this.deadLetter(envelope as Envelope, payload, "unknown_urn", error, "unknown_urn", counted);
           await this.commit(payload);
@@ -836,24 +835,42 @@ export class KafkaConsumer {
     }
   }
 
+  /** This delivery of the record: its in-process count and the counted attempts (carried `attempts` + deliveries seen). */
+  private countDelivery(payload: EachMessagePayload, envelope: IncomingEnvelope): { key: string; seen: number; counted: number } {
+    const key = `${payload.topic}:${payload.partition}:${payload.message.offset}`;
+    const seen = (this.redeliveries.get(key) ?? 0) + 1;
+    return { key, seen, counted: (typeof envelope.attempts === "number" ? envelope.attempts : 0) + seen };
+  }
+
   private rememberDelivery(key: string, seen: number): void {
-    this.unknownUrnDeliveries.delete(key); // re-insert so the Map keeps the most recently seen entry last
-    this.unknownUrnDeliveries.set(key, seen);
-    if (this.unknownUrnDeliveries.size > MAX_TRACKED_DELIVERIES) {
-      const oldest = this.unknownUrnDeliveries.keys().next().value;
-      if (oldest !== undefined) this.unknownUrnDeliveries.delete(oldest);
+    this.redeliveries.delete(key); // re-insert so the Map keeps the most recently seen entry last
+    this.redeliveries.set(key, seen);
+    if (this.redeliveries.size > MAX_TRACKED_DELIVERIES) {
+      const oldest = this.redeliveries.keys().next().value;
+      if (oldest !== undefined) this.redeliveries.delete(oldest);
     }
   }
 
   private async retryOrDeadLetter(payload: EachMessagePayload, envelope: Envelope, error: unknown): Promise<void> {
     const hasTiers = this.options.retryTopics?.hasTiers() ?? false;
-    const hasDlq = (this.options.retryTopics?.dlqTopic ?? null) !== null;
-    if (!hasTiers && !hasDlq) {
-      void error; // reported via onError afterwards; Kafka has nowhere to put the failure
-      throw new BabelQueueError("Kafka per-record retry requires retry topics and/or a DLQ; neither is configured.");
+    if (!hasTiers) {
+      // No tier to republish to (broker-bindings §6.5, ADR-0044): the record is redelivered in place (the offset stays
+      // uncommitted and the handler error is rethrown, which makes the consumer redeliver it), but only up to
+      // `maxTries` deliveries counted per offset in this process, on top of the attempts it carries. This holds with
+      // or without a DLQ: nothing is dead-lettered on the first failure. At the cap the record is dead-lettered
+      // (`<topic>.dlq`) or, with no DLQ, dropped with one `exhausted` warning, and the caller commits the offset, so
+      // the partition is never stuck. A delay or `release` without tiers still raises (`republishRetry`).
+      const { key, seen, counted: deliveries } = this.countDelivery(payload, envelope);
+      if (deliveries < this.maxTries) {
+        this.rememberDelivery(key, seen);
+        throw error;
+      }
+      this.redeliveries.delete(key);
+      await this.deadLetter(envelope, payload, "failed", error, "exhausted", deliveries);
+      return;
     }
     const counted = (envelope.attempts ?? 0) + 1;
-    if (hasTiers && counted < this.maxTries) {
+    if (counted < this.maxTries) {
       await this.republishRetry(payload, envelope);
     } else {
       await this.deadLetter(envelope, payload, "failed", error, "exhausted", counted);

@@ -87,11 +87,12 @@ test("a throwing handler requeues with attempts + 1 and acks the reservation", a
   );
 
   assert.ok(reported instanceof Error);
-  // one gated script puts the message back with attempts incremented and settles the reservation
-  const release = client.called("legacyRelease");
-  assert.equal(release.length, 1);
-  assert.equal(release[0]!.keys[0], "orders");
-  assert.equal((EnvelopeCodec.decode(release[0]!.args[2]!) as Envelope).attempts, 1);
+  // with the default retry_after (90 s) the retry is held: one gated script re-arms the reservation with attempts + 1
+  assert.equal(client.called("legacyRelease").length, 0, "not put straight back on the ready list");
+  const rearm = client.called("legacyRearm");
+  assert.equal(rearm.length, 1);
+  assert.deepEqual(rearm[0]!.keys, ["orders:processing", "orders:processing:deadlines"]);
+  assert.equal((EnvelopeCodec.decode(rearm[0]!.args[2]!) as Envelope).attempts, 1);
 });
 
 test("a terminal failure dead-letters to <queue>.dlq with a dead_letter block", async () => {
@@ -401,10 +402,10 @@ test("unknown URN with fail reports, requeues with attempts + 1 and settles the 
   );
 
   assert.ok(reported instanceof UnknownUrnError);
-  const release = client.called("legacyRelease");
-  assert.equal(release.length, 1, "the reservation leaves :processing through the gated release");
-  assert.equal(release[0]!.keys[0], "orders");
-  assert.equal((EnvelopeCodec.decode(release[0]!.args[2]!) as Envelope).attempts, 1);
+  const rearm = client.called("legacyRearm");
+  assert.equal(rearm.length, 1, "the reservation is re-armed through the gated script (held for retry_after)");
+  assert.equal(rearm[0]!.keys[0], "orders:processing");
+  assert.equal((EnvelopeCodec.decode(rearm[0]!.args[2]!) as Envelope).attempts, 1);
   assert.equal(client.called("legacyDeadLetter").length, 0);
 });
 
@@ -874,4 +875,169 @@ test("a throwing onWarn does not break the settle of a dropped message", async (
     legacy(EnvelopeCodec.encode(envelope(2))),
   );
   assert.equal(client.called("legacyAck").length, 1);
+});
+
+// --- ADR-0044 / retry delay: a retry below the cap is held, not burned within milliseconds --------------------
+
+const failingHandlers: BabelHandlers = { [URN]: () => { throw new Error("boom"); } };
+
+test("legacy retry below the cap is re-armed under floor(now) + retryAfter with attempts + 1 and a fresh token", async () => {
+  const client = new FakeRedis();
+  const raw = EnvelopeCodec.encode(envelope(0));
+  await new RedisConsumer(client, "orders", failingHandlers, { maxTries: 3, clock: () => 1000.9, retryAfter: 30, onError: () => undefined }).handle(legacy(raw));
+  const rearm = client.called("legacyRearm");
+  assert.equal(rearm.length, 1);
+  assert.equal(rearm[0]!.args[0], TOKEN);
+  assert.equal(rearm[0]!.args[1], raw, "the live element is matched by its exact raw value");
+  assert.equal(rearm[0]!.args[3], "1030", "deadline = floor(now) + retryAfter");
+  assert.equal(rearm[0]!.args.length, 4, "ARGV = [token, raw, raw', deadline]: the reservation's token is kept (section 1.7)");
+});
+
+test("legacy retry with retryAfter null and nothing configured goes straight back on the ready list", async () => {
+  const client = new FakeRedis();
+  await new RedisConsumer(client, "orders", failingHandlers, { maxTries: 3, retryAfter: null, onError: () => undefined }).handle(legacy(EnvelopeCodec.encode(envelope(0))));
+  assert.equal(client.called("legacyRearm").length, 0);
+  assert.equal(client.called("legacyRelease").length, 1);
+});
+
+test("legacy retry: releaseDelay beats the backoff, the backoff beats retryAfter, jitter-free d(n) grows per attempt", async () => {
+  const deadlines = async (options: Record<string, unknown>, attempts: number): Promise<string | undefined> => {
+    const client = new FakeRedis();
+    await new RedisConsumer(client, "orders", failingHandlers, { maxTries: 9, clock: () => 100, retryAfter: 90, onError: () => undefined, ...options }).handle(
+      legacy(EnvelopeCodec.encode(envelope(attempts))),
+    );
+    return client.called("legacyRearm")[0]?.args[3];
+  };
+  assert.equal(await deadlines({}, 0), "190", "default: retryAfter");
+  assert.equal(await deadlines({ retryBackoff: 2, retryBackoffMultiplier: 3 }, 0), "102", "d(1) = 2");
+  assert.equal(await deadlines({ retryBackoff: 2, retryBackoffMultiplier: 3 }, 1), "106", "d(2) = 6");
+  assert.equal(await deadlines({ retryBackoff: 2, retryBackoffMultiplier: 3, retryBackoffMax: 5 }, 2), "105", "capped at retryBackoffMax");
+  assert.equal(await deadlines({ retryBackoff: 2, releaseDelay: 7 }, 0), "107", "releaseDelay wins");
+  assert.equal(await deadlines({ releaseDelay: (n: number) => n * 10 }, 1), "110", "a function gets the delivered attempts (as @babelqueue/sqs)");
+  assert.equal(await deadlines({ releaseDelay: (n: number) => n + 5 }, 0), "105", "0 on the first delivery");
+  assert.equal(await deadlines({ retryBackoff: 1.2 }, 0), "102", "a delay is ceiled to whole seconds");
+  assert.equal(await deadlines({ retryAfter: null, retryBackoff: 5 }, 0), "105", "an explicit backoff delays even with recovery disabled");
+});
+
+test("releaseDelay: 0 is skipped, never final: the legacy retry falls through to retryAfter (section 1.7)", async () => {
+  const client = new FakeRedis();
+  await new RedisConsumer(client, "orders", failingHandlers, { maxTries: 3, releaseDelay: 0, clock: () => 100, onError: () => undefined }).handle(legacy(EnvelopeCodec.encode(envelope(0))));
+  assert.equal(client.called("legacyRelease").length, 0, "not put back on the ready list at once while a lease exists");
+  assert.equal(client.called("legacyRearm")[0]!.args[3], "190", "retryAfter 90 s");
+});
+
+test("an unknown URN under fail is retried with the same delay below the cap; the release strategy stays immediate", async () => {
+  const fail = new FakeRedis();
+  await new RedisConsumer(fail, "orders", {}, { maxTries: 3, onError: () => undefined }).handle(legacy(EnvelopeCodec.encode(envelope(0))));
+  assert.equal(fail.called("legacyRearm").length, 1);
+  const release = new FakeRedis();
+  await new RedisConsumer(release, "orders", {}, { unknownUrn: UnknownUrnStrategy.RELEASE }).handle(legacy(EnvelopeCodec.encode(envelope(0))));
+  assert.equal(release.called("legacyRearm").length, 0);
+  assert.equal(release.called("legacyRelease").length, 1);
+});
+
+test("a retry at the cap is never delayed: it dead-letters", async () => {
+  const client = new FakeRedis();
+  await new RedisConsumer(client, "orders", failingHandlers, { maxTries: 3, onError: () => undefined }).handle(legacy(EnvelopeCodec.encode(envelope(2))));
+  assert.equal(client.called("legacyRearm").length, 0);
+  assert.equal(client.called("legacyDeadLetter").length, 1);
+});
+
+test("zset keeps an immediate retry by default and delays it only when a backoff or releaseDelay is configured", async () => {
+  const zsetReservation = (raw: string): Reservation => ({ layout: "zset", raw, reserved: raw });
+  const score = async (options: Record<string, unknown>): Promise<string | undefined> => {
+    const client = new FakeRedis();
+    await new RedisConsumer(client, "orders", failingHandlers, { layout: "zset", maxTries: 3, clock: () => 500, onError: () => undefined, ...options }).handle(
+      zsetReservation(EnvelopeCodec.encode(envelope(0))),
+    );
+    return client.called("zsetRelease")[0]?.args[1];
+  };
+  assert.equal(await score({}), "500", "default: due now");
+  assert.equal(await score({ retryBackoff: 4 }), "504");
+  assert.equal(await score({ releaseDelay: 9 }), "509");
+});
+
+test("a re-arm whose reservation already expired warns and writes nothing else", async () => {
+  const client = new FakeRedis();
+  client.gateReply = 0;
+  const warnings: string[] = [];
+  await new RedisConsumer(client, "orders", failingHandlers, { maxTries: 3, onWarn: (m) => warnings.push(m), onError: () => undefined }).handle(legacy(EnvelopeCodec.encode(envelope(0))));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /reservation expired/);
+});
+
+test("an invalid backoff parameter is rejected when the consumer is built", () => {
+  assert.throws(() => new RedisConsumer(new FakeRedis(), "orders", {}, { retryBackoff: -1 }), /retryBackoff/);
+  assert.throws(() => new RedisConsumer(new FakeRedis(), "orders", {}, { retryJitter: "x" as "none" }), /retryJitter/);
+});
+
+test("a throwing releaseDelay function is reported and the next step applies: retryAfter, or an immediate counted release without one", async () => {
+  const thrower = (): number => { throw new Error("delay down"); };
+  const lease = new FakeRedis();
+  const errors: unknown[] = [];
+  await new RedisConsumer(lease, "orders", failingHandlers, { maxTries: 3, clock: () => 100, releaseDelay: thrower, onError: (e) => void errors.push(e) }).handle(
+    legacy(EnvelopeCodec.encode(envelope(0))),
+  );
+  assert.equal(errors.length, 2, "the handler failure and the delay failure");
+  assert.match((errors[1] as Error).message, /delay down/);
+  assert.equal(lease.called("legacyRelease").length, 0);
+  assert.equal(lease.called("legacyRearm")[0]!.args[3], "190", "falls through to retryAfter");
+
+  const backoff = new FakeRedis();
+  await new RedisConsumer(backoff, "orders", failingHandlers, { maxTries: 3, clock: () => 100, releaseDelay: thrower, retryBackoff: 4, onError: () => undefined }).handle(
+    legacy(EnvelopeCodec.encode(envelope(0))),
+  );
+  assert.equal(backoff.called("legacyRearm")[0]!.args[3], "104", "falls through to the backoff");
+
+  const none = new FakeRedis();
+  await new RedisConsumer(none, "orders", failingHandlers, { maxTries: 3, retryAfter: null, releaseDelay: thrower, onError: () => undefined }).handle(
+    legacy(EnvelopeCodec.encode(envelope(0))),
+  );
+  assert.equal(none.called("legacyRearm").length, 0);
+  assert.equal(none.called("legacyRelease").length, 1, "retryAfter null and nothing positive: released at once, counted");
+  assert.equal((EnvelopeCodec.decode(none.called("legacyRelease")[0]!.args[2]!) as Envelope).attempts, 1);
+});
+
+test("legacy retry: a zero never wins over a later positive step (0 / () => 0 / backoff 0 fall through)", async () => {
+  const deadline = async (options: Record<string, unknown>): Promise<string | undefined> => {
+    const client = new FakeRedis();
+    await new RedisConsumer(client, "orders", failingHandlers, { maxTries: 9, clock: () => 100, retryAfter: 90, onError: () => undefined, ...options }).handle(
+      legacy(EnvelopeCodec.encode(envelope(0))),
+    );
+    return client.called("legacyRearm")[0]?.args[3];
+  };
+  assert.equal(await deadline({ releaseDelay: 0, retryBackoff: 2 }), "102", "release 0 -> backoff");
+  assert.equal(await deadline({ releaseDelay: () => 0, retryBackoff: 2 }), "102", "a function returning 0 -> backoff");
+  assert.equal(await deadline({ releaseDelay: 0, retryBackoff: 0 }), "190", "release 0 and backoff 0 -> retryAfter");
+  assert.equal(await deadline({ retryBackoff: 0 }), "190", "a backoff of 0 alone -> retryAfter");
+  assert.equal(await deadline({ retryBackoff: 5, retryBackoffMultiplier: 0 }), "105", "n = 1 uses base * 0^0 = base");
+  assert.equal(await deadline({ retryBackoff: 0, retryBackoffMultiplier: 3, retryJitter: "full" }), "190", "a zero backoff with jitter or a multiplier still falls through");
+  assert.equal(await deadline({ retryBackoffMax: 4 }), "190", "a cap alone gives a 0 backoff -> retryAfter");
+  assert.equal(await deadline({ releaseDelay: -3 }), "190", "negative -> retryAfter");
+  assert.equal(await deadline({ releaseDelay: Number.NaN }), "190", "NaN -> retryAfter");
+  assert.equal(await deadline({ releaseDelay: 5, retryBackoff: 2 }), "105", "a positive explicit delay still wins");
+  assert.equal(await deadline({ retryAfter: 0, releaseDelay: 0 }), undefined, "retry_after 0 and no positive delay: nothing to hold, not re-armed");
+  assert.equal(await deadline({ retryAfter: 0, releaseDelay: 6 }), "106", "a positive explicit delay still holds with retry_after 0");
+});
+
+test("legacy retry with retry_after 0 (or null) and no positive delay is released at once, counted, through the gate", async () => {
+  for (const retryAfter of [0, null]) {
+    const client = new FakeRedis();
+    await new RedisConsumer(client, "orders", failingHandlers, { maxTries: 3, retryAfter, releaseDelay: 0, onError: () => undefined }).handle(
+      legacy(EnvelopeCodec.encode(envelope(0))),
+    );
+    assert.equal(client.called("legacyRearm").length, 0, `retryAfter ${String(retryAfter)}: not held on :processing`);
+    const release = client.called("legacyRelease");
+    assert.equal(release.length, 1);
+    assert.equal(release[0]!.keys[0], "orders", "back on the ready list");
+    assert.equal((EnvelopeCodec.decode(release[0]!.args[2]!) as Envelope).attempts, 1, "counted");
+  }
+});
+
+test("an explicit legacy release(delay = 0) goes straight back on the ready list (never re-armed)", async () => {
+  const client = new FakeRedis();
+  const queue = new RedisQueue(client, "orders");
+  assert.equal(await queue.release(legacy('{"job":"urn:x"}'), 0, '{"job":"urn:x","attempts":1}'), true);
+  assert.equal(client.called("legacyRelease").length, 1);
+  assert.equal(client.called("legacyRearm").length, 0);
 });

@@ -192,14 +192,125 @@ test("terminal failure goes to the DLQ with a dead_letter block", async () => {
   assert.equal(dead.dead_letter!.reason, "failed");
 });
 
-test("retry without topics or DLQ raises", async () => {
+test("no tiers and no DLQ: a failing handler is redelivered in place (rethrown, not committed) below the cap", async () => {
   const consumer = new FakeConsumer();
   const handlers: BabelHandlers = {
     [URN]: () => {
       throw new Error("boom");
     },
   };
-  await assert.rejects(new KafkaConsumer(consumer, handlers).handle(payloadFor(envelope(0))));
+  const errors: unknown[] = [];
+  await assert.rejects(new KafkaConsumer(consumer, handlers, { onError: (e) => void errors.push(e) }).handle(payloadFor(envelope(0))), /boom/);
+  assert.equal(consumer.committed.length, 0);
+  assert.equal(errors.length, 1, "the failure is reported");
+});
+
+test("no tiers and no DLQ: a failing handler is redelivered until maxTries, then committed with one reason=exhausted warning", async () => {
+  const consumer = new FakeConsumer();
+  const producer = new FakeProducer();
+  const warnings: string[] = [];
+  const errors: unknown[] = [];
+  let calls = 0;
+  const env = envelope(0);
+  const kafka = new KafkaConsumer(consumer, { [URN]: () => { calls += 1; throw new Error("boom"); } }, {
+    producer,
+    maxTries: 3,
+    onWarn: (m) => warnings.push(m),
+    onError: (e) => void errors.push(e),
+  });
+  await assert.rejects(kafka.handle(payloadFor(env, "30")), /boom/);
+  await assert.rejects(kafka.handle(payloadFor(env, "30")), /boom/);
+  assert.deepEqual(consumer.committed, []);
+  assert.deepEqual(warnings, []);
+
+  await kafka.handle(payloadFor(env, "30"));
+
+  assert.equal(calls, 3);
+  assert.equal(errors.length, 3, "every delivery is reported");
+  assert.deepEqual(consumer.committed, [{ topic: "orders", partition: 0, offset: "31" }]);
+  assert.equal(producer.sent.length, 0, "nothing is republished or dead-lettered");
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0]!), { reason: "exhausted", meta_id: env.meta.id, trace_id: "trace-1", queue: "orders", attempts: "3" });
+});
+
+test("no tiers and no DLQ: the count is per offset, includes the attempts the record carries, and restarts after the drop", async () => {
+  const consumer = new FakeConsumer();
+  const warnings: string[] = [];
+  const kafka = new KafkaConsumer(consumer, { [URN]: () => { throw new Error("boom"); } }, { maxTries: 3, onWarn: (m) => warnings.push(m), onError: () => undefined });
+  await assert.rejects(kafka.handle(payloadFor(envelope(0), "1")));
+  await assert.rejects(kafka.handle(payloadFor(envelope(0), "2")));
+  assert.deepEqual(warnings, [], "two offsets, one delivery each");
+  await kafka.handle(payloadFor(envelope(2), "3")); // carried attempts 2 + this delivery = 3
+  assert.deepEqual(consumer.committed, [{ topic: "orders", partition: 0, offset: "4" }]);
+  assert.equal(warnings.length, 1);
+  // the dropped offset's counter is gone: a record that comes back at the same offset starts again
+  await assert.rejects(kafka.handle(payloadFor(envelope(0), "3")));
+  assert.equal(consumer.committed.length, 1);
+});
+
+test("no tiers and no DLQ: a delay or release still raises (it needs a tier) and is not counted away", async () => {
+  const consumer = new FakeConsumer();
+  await assert.rejects(
+    new KafkaConsumer(consumer, {}, { unknownUrn: UnknownUrnStrategy.RELEASE, producer: new FakeProducer() }).handle(payloadFor(envelope(0))),
+    /retry topics/,
+  );
+  assert.equal(consumer.committed.length, 0);
+});
+
+test("with tiers the handler-failure path is unchanged: retry to the tier, then the DLQ at the cap", async () => {
+  const failing: BabelHandlers = { [URN]: () => { throw new Error("boom"); } };
+  const producer = new FakeProducer();
+  const consumer = new FakeConsumer();
+  const kafka = new KafkaConsumer(consumer, failing, { producer, retryTopics: new RetryTopics("orders", [5000]), maxTries: 3, onError: () => undefined });
+  await kafka.handle(payloadFor(envelope(0), "1"));
+  assert.equal(producer.sent[0]!.topic, "orders.retry.1");
+  await kafka.handle(payloadFor(envelope(2), "2"));
+  assert.equal(producer.sent[1]!.topic, "orders.dlq");
+  assert.equal(consumer.committed.length, 2);
+});
+
+test("no tiers but a DLQ: a failing handler is NOT dead-lettered on the first failure; it is redelivered in place up to maxTries", async () => {
+  const consumer = new FakeConsumer();
+  const producer = new FakeProducer();
+  const errors: unknown[] = [];
+  const warnings: string[] = [];
+  let calls = 0;
+  const kafka = new KafkaConsumer(consumer, { [URN]: () => { calls += 1; throw new Error("boom"); } }, {
+    producer,
+    retryTopics: new RetryTopics("orders", []), // no tiers, default DLQ orders.dlq
+    maxTries: 3,
+    onError: (e) => void errors.push(e),
+    onWarn: (m) => warnings.push(m),
+  });
+  const env = envelope(0);
+  await assert.rejects(kafka.handle(payloadFor(env, "20")), /boom/);
+  await assert.rejects(kafka.handle(payloadFor(env, "20")), /boom/);
+  assert.equal(producer.sent.length, 0, "nothing is written to the DLQ while the retry is in progress");
+  assert.deepEqual(consumer.committed, []);
+
+  await kafka.handle(payloadFor(env, "20"));
+
+  assert.equal(calls, 3);
+  assert.equal(errors.length, 3);
+  assert.equal(producer.sent.length, 1);
+  assert.equal(producer.sent[0]!.topic, "orders.dlq");
+  const dead = EnvelopeCodec.decode(String(producer.sent[0]!.messages[0]!.value)) as Envelope;
+  assert.equal(dead.dead_letter!.reason, "failed");
+  assert.deepEqual(consumer.committed, [{ topic: "orders", partition: 0, offset: "21" }]);
+  assert.deepEqual(warnings, [], "the DLQ is on: no terminal-drop warning");
+});
+
+test("no tiers but a DLQ: the carried attempts count, so a record already at maxTries - 1 is dead-lettered on its first delivery here", async () => {
+  const consumer = new FakeConsumer();
+  const producer = new FakeProducer();
+  await new KafkaConsumer(consumer, { [URN]: () => { throw new Error("boom"); } }, {
+    producer,
+    retryTopics: new RetryTopics("orders", []),
+    maxTries: 3,
+    onError: () => undefined,
+  }).handle(payloadFor(envelope(2), "4"));
+  assert.equal(producer.sent[0]!.topic, "orders.dlq");
+  assert.deepEqual(consumer.committed, [{ topic: "orders", partition: 0, offset: "5" }]);
 });
 
 test("unknown URN fail throws and does not commit below the cap", async () => {
