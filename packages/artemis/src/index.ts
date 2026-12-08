@@ -454,10 +454,24 @@ export type BabelHandler = (envelope: Envelope, message: AmqpMessage, headers: H
 /** A map of URN → handler. */
 export type BabelHandlers = Record<string, BabelHandler>;
 
+/** Why a delivery was accepted and dropped with no DLQ sender (ADR-0044 decision 2). */
+export type TerminalDropReason = "exhausted" | "unknown_urn" | "dead_letter_disabled";
+
 /** Options for {@link ArtemisConsumer}. */
 export interface ArtemisConsumerOptions {
-  /** A sender to `<queue>.dlq`; enables cross-language dead-lettering. Without it a terminal failure drops. */
+  /**
+   * A sender to `<queue>.dlq`; enables cross-language dead-lettering. Without it a terminal failure drops: the
+   * message is accepted and one warning is written through {@link onWarn} (ADR-0044).
+   */
   deadLetterSender?: AmqpSender;
+  /**
+   * Receives the terminal-drop warning (ADR-0044): `reason=exhausted|dead_letter_disabled meta_id=... trace_id=...
+   * queue=... attempts=...` (default `console.warn`). Written when the consumer accepts a message it did not handle
+   * and keeps nowhere because there is no {@link deadLetterSender}: an exhausted handler failure, the `dead_letter`
+   * strategy, a poison body or a version-gated delivery. Not written for `unknownUrn: "delete"` (an explicit choice),
+   * a retry below `maxTries`, or `fail`/`release` (the broker's redelivery and `max-delivery-attempts` / DLA own those).
+   */
+  onWarn?: (message: string) => void;
   /**
    * How long (ms) every dead-letter path (version gate, poison, unknown-URN `dead_letter`, terminal
    * handler failure) waits for the broker to accept the DLQ delivery before it releases the source
@@ -512,6 +526,7 @@ export interface ArtemisConsumerOptions {
 export class ArtemisConsumer {
   private readonly maxTries: number;
   private readonly unknownUrn: string;
+  private readonly warn: (message: string) => void;
   private listenedQueue: string | undefined;
 
   constructor(
@@ -520,6 +535,7 @@ export class ArtemisConsumer {
   ) {
     this.maxTries = options.maxTries ?? 3;
     this.unknownUrn = options.unknownUrn ?? UnknownUrnStrategy.FAIL;
+    this.warn = options.onWarn ?? ((message) => console.warn(message));
   }
 
   /** Wire this consumer to a rhea receiver's `message` event (auto-accept must be off). */
@@ -606,7 +622,9 @@ export class ArtemisConsumer {
     } else if (this.options.deadLetterSender) {
       await this.settleAfterDeadLetter(context, envelope, () => this.deadLetter(context, envelope, "failed", error));
     } else {
-      delivery?.accept(); // terminal, no DLQ → drop
+      // terminal, no DLQ → drop, never silently (ADR-0044)
+      this.warnTerminalDrop("exhausted", context, envelope, (envelope.attempts ?? 0) + 1);
+      delivery?.accept();
     }
   }
 
@@ -632,7 +650,11 @@ export class ArtemisConsumer {
 
   private async deadLetter(context: AmqpEventContext, envelope: Envelope, reason: string, error?: unknown): Promise<void> {
     const sender = this.options.deadLetterSender;
-    if (!sender) return;
+    if (!sender) {
+      // the dead_letter strategy with no sender: the caller accepts right after, a logged terminal drop (ADR-0044)
+      this.warnTerminalDrop("dead_letter_disabled", context, envelope, envelope.attempts ?? 0);
+      return;
+    }
     const original = envelope.meta?.queue ?? "";
     const annotated = annotate(envelope, reason, original, {
       attempts: envelope.attempts ?? 0,
@@ -653,6 +675,10 @@ export class ArtemisConsumer {
   private async settleVersionGated(context: AmqpEventContext, message: AmqpMessage, gateError: BabelQueueError): Promise<void> {
     const delivery = context.delivery;
     if (this.unknownUrn === UnknownUrnStrategy.DELETE || this.options.deadLetterSender === undefined) {
+      if (this.unknownUrn !== UnknownUrnStrategy.DELETE) {
+        // no DLQ sender: the version-gated delivery is dropped, logged (ADR-0044); an explicit `delete` is not
+        this.warnTerminalDrop("dead_letter_disabled", context, EnvelopeCodec.decode(messageBody(message)), undefined);
+      }
       delivery?.accept();
       this.safeReport(gateError, null, context);
       return;
@@ -685,6 +711,10 @@ export class ArtemisConsumer {
     const delivery = context.delivery;
     const sender = this.options.deadLetterSender;
     if (this.unknownUrn === UnknownUrnStrategy.DELETE || sender === undefined) {
+      if (this.unknownUrn !== UnknownUrnStrategy.DELETE) {
+        // no DLQ sender: the poison body is dropped, logged (ADR-0044); an explicit `delete` is not
+        this.warnTerminalDrop("dead_letter_disabled", context, decoded, deliveryCount(message));
+      }
       delivery?.accept();
       return;
     }
@@ -709,6 +739,34 @@ export class ArtemisConsumer {
   private async sendToDeadLetter(sender: AmqpSender, message: AmqpMessage, queue: string, reason: string): Promise<void> {
     await sendConfirmed(sender, message, this.options.deadLetterTimeoutMs ?? DEFAULT_DLQ_CONFIRM_TIMEOUT_MS);
     this.notifyDeadLetter({ queue, deadLetterQueue: sender.target?.address ?? "", reason });
+  }
+
+  /**
+   * The terminal-drop warning (ADR-0044 decision 2): exactly one record through `onWarn`, as `key=value` pairs;
+   * `meta_id` / `trace_id` are empty when the body is not an envelope, `attempts` is left out when unknown.
+   */
+  private warnTerminalDrop(
+    reason: TerminalDropReason,
+    context: AmqpEventContext,
+    ids: IncomingEnvelope,
+    attempts: number | undefined,
+  ): void {
+    const metaId: unknown = (ids.meta as { id?: unknown } | null | undefined)?.id;
+    const traceId: unknown = ids.trace_id;
+    const bodyQueue: unknown = (ids.meta as { queue?: unknown } | null | undefined)?.queue;
+    const queue = this.sourceQueue(context, null) || (typeof bodyQueue === "string" ? bodyQueue : "");
+    const fields = [
+      `reason=${reason}`,
+      `meta_id=${typeof metaId === "string" ? metaId : ""}`,
+      `trace_id=${typeof traceId === "string" ? traceId : ""}`,
+      `queue=${queue}`,
+    ];
+    if (attempts !== undefined) fields.push(`attempts=${attempts}`);
+    try {
+      this.warn(`BabelQueue: terminal drop, no dead-letter sender is configured: ${fields.join(" ")}`);
+    } catch {
+      // a failing warning sink must never reach the settle path (a throw here would skip or unwind the settlement)
+    }
   }
 
   /** The source queue of a dead-letter record: the envelope's `meta.queue`, else the configured or listened queue. */

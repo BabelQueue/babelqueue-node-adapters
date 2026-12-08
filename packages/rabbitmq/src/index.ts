@@ -182,8 +182,16 @@ export type BabelHandlers = Record<string, BabelHandler>;
 export interface RabbitMQConsumerOptions {
   /** Attempts before terminal dead-lettering (default 3). */
   maxTries?: number;
-  /** The dead-letter queue (default `<queue>.dlq`); set to `null` to drop on terminal failure. */
+  /**
+   * The dead-letter queue (default `<queue>.dlq`); set to `null` to drop on terminal failure: the delivery is
+   * acknowledged and dropped with one warning through {@link onWarn} (ADR-0044), nothing is written.
+   */
   deadLetterQueue?: string | null;
+  /**
+   * Receives the terminal-drop warning (ADR-0044): `reason=exhausted|unknown_urn|dead_letter_disabled meta_id=...
+   * trace_id=... queue=... attempts=...` (default `console.warn`).
+   */
+  onWarn?: (message: string) => void;
   /** Strategy for a URN with no handler (default `fail`). */
   unknownUrn?: string;
   /** Called for a non-conformant message, an unmapped URN, or a throwing handler. */
@@ -203,6 +211,9 @@ export interface RabbitMQConsumerOptions {
    */
   deadLetterObserver?: DeadLetterObserver;
 }
+
+/** Why a delivery was dropped with the DLQ off (ADR-0044 decision 2). */
+export type TerminalDropReason = "exhausted" | "unknown_urn" | "dead_letter_disabled";
 
 /** Call the dead-letter observer without letting it affect settlement: a throw or a rejection is logged, not propagated. */
 function notifyDeadLetter(observer: DeadLetterObserver | undefined, event: DeadLetterEvent): void {
@@ -232,6 +243,7 @@ export class RabbitMQConsumer {
   private readonly maxTries: number;
   private readonly dlq: string | null;
   private readonly unknownUrn: string;
+  private readonly warn: (message: string) => void;
   private readonly idleMinMs: number;
   private readonly idleMaxMs: number;
 
@@ -244,6 +256,7 @@ export class RabbitMQConsumer {
     this.maxTries = options.maxTries ?? 3;
     this.dlq = options.deadLetterQueue === undefined ? `${queue}.dlq` : options.deadLetterQueue;
     this.unknownUrn = options.unknownUrn ?? UnknownUrnStrategy.FAIL;
+    this.warn = options.onWarn ?? ((message) => console.warn(message));
     const idleMin = options.idleBackoffMinMs ?? DEFAULT_IDLE_BACKOFF_MIN_MS;
     const idleMax = options.idleBackoffMaxMs ?? DEFAULT_IDLE_BACKOFF_MAX_MS;
     if (!Number.isFinite(idleMin) || !Number.isFinite(idleMax)) {
@@ -287,7 +300,7 @@ export class RabbitMQConsumer {
 
     if (!EnvelopeCodec.accepts(decoded)) {
       this.report(new BabelQueueError("Rejected a non-conformant BabelQueue envelope from RabbitMQ."), decoded, message);
-      await this.deadLetterRaw(raw);
+      await this.deadLetterRaw(raw, decoded);
       this.channel.ack(message);
       return;
     }
@@ -316,7 +329,7 @@ export class RabbitMQConsumer {
         this.channel.ack(message);
         return;
       case UnknownUrnStrategy.DEAD_LETTER:
-        await this.deadLetter(envelope, "unknown_urn");
+        await this.deadLetter(envelope, "unknown_urn", undefined, "dead_letter_disabled");
         this.channel.ack(message);
         return;
       case UnknownUrnStrategy.RELEASE:
@@ -324,19 +337,26 @@ export class RabbitMQConsumer {
         this.channel.ack(message);
         return;
       default: {
-        // FAIL: surface and do NOT ack — the unacked delivery is redelivered on channel recovery.
+        // FAIL: counted like a failing handler (ADR-0044): republish with `attempts + 1` and ack until the cap, then
+        // the DLQ, or, with none, a logged drop. An unacked delivery would be redelivered without end.
         const error = new UnknownUrnError(urn);
         this.report(error, envelope, message);
-        throw error;
+        await this.retryOrDeadLetter(envelope, error);
+        this.channel.ack(message);
+        return;
       }
     }
   }
 
   private async retryOrDeadLetter(envelope: Envelope, error: unknown): Promise<void> {
-    if ((envelope.attempts ?? 0) + 1 < this.maxTries) {
+    // The counted attempt: the delivered attempts plus one for this delivery (ADR-0036 decision 8).
+    const counted = (envelope.attempts ?? 0) + 1;
+    if (counted < this.maxTries) {
       await this.requeue(envelope);
+    } else if (error instanceof UnknownUrnError) {
+      await this.deadLetter(envelope, "unknown_urn", error, "unknown_urn", counted);
     } else {
-      await this.deadLetter(envelope, "failed", error);
+      await this.deadLetter(envelope, "failed", error, "exhausted", counted);
     }
   }
 
@@ -346,8 +366,18 @@ export class RabbitMQConsumer {
     this.channel.sendToQueue(this.queue, Buffer.from(EnvelopeCodec.encode(bumped), "utf8"), amqpProperties(bumped));
   }
 
-  private async deadLetter(envelope: Envelope, reason: string, error?: unknown): Promise<void> {
-    if (!this.dlq) return;
+  private async deadLetter(
+    envelope: Envelope,
+    reason: string,
+    error: unknown,
+    dropReason: TerminalDropReason,
+    counted?: number,
+  ): Promise<void> {
+    if (!this.dlq) {
+      // The DLQ is off: the caller acks right after, a terminal drop that is never silent (ADR-0044).
+      this.warnTerminalDrop(dropReason, envelope, counted ?? envelope.attempts ?? 0);
+      return;
+    }
     const annotated = annotate(envelope, reason, envelope.meta?.queue ?? this.queue, {
       attempts: envelope.attempts ?? 0,
       error: error instanceof Error ? error.message : null,
@@ -361,10 +391,34 @@ export class RabbitMQConsumer {
     });
   }
 
-  private async deadLetterRaw(raw: string): Promise<void> {
-    if (!this.dlq) return;
+  private async deadLetterRaw(raw: string, decoded: IncomingEnvelope): Promise<void> {
+    if (!this.dlq) {
+      this.warnTerminalDrop("dead_letter_disabled", decoded, undefined);
+      return;
+    }
     this.channel.sendToQueue(this.dlq, Buffer.from(raw, "utf8"));
     notifyDeadLetter(this.options.deadLetterObserver, { queue: this.queue, deadLetterQueue: this.dlq, reason: "" });
+  }
+
+  /**
+   * The terminal-drop warning (ADR-0044 decision 2): exactly one record through `onWarn`, as `key=value` pairs;
+   * `meta_id` / `trace_id` are empty when the body is not an envelope, `attempts` is left out when unknown.
+   */
+  private warnTerminalDrop(reason: TerminalDropReason, source: IncomingEnvelope, attempts: number | undefined): void {
+    const metaId = (source.meta as { id?: unknown } | null | undefined)?.id;
+    const traceId = typeof source.trace_id === "string" ? source.trace_id : "";
+    const fields = [
+      `reason=${reason}`,
+      `meta_id=${typeof metaId === "string" ? metaId : ""}`,
+      `trace_id=${traceId}`,
+      `queue=${this.queue}`,
+    ];
+    if (attempts !== undefined) fields.push(`attempts=${attempts}`);
+    try {
+      this.warn(`BabelQueue: terminal drop, the dead-letter queue is off: ${fields.join(" ")}`);
+    } catch {
+      // a failing warning sink must never reach the settle path (a throw here would skip or unwind the settlement)
+    }
   }
 
   private report(error: unknown, envelope: IncomingEnvelope | null, message: AmqpMessage): void {

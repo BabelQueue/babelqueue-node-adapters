@@ -386,3 +386,152 @@ for (const { name, key } of KEY_CASES) {
     }
   });
 }
+
+test("an unknown URN under fail with no DLQ ends at maxTries with one warning and the partition advances (ADR-0044)", { skip: SKIP }, async () => {
+  const suffix = randomUUID().replace(/-/g, "").slice(0, 8);
+  const work = `bq-it-unknown-${suffix}`;
+  const client = await newClient();
+  await createTopics(client, [work]);
+
+  const producer = client.producer();
+  const raw = client.consumer({ groupId: `bq-it-group-${suffix}` });
+  await producer.connect();
+  await raw.connect();
+  await raw.subscribe({ topics: [work], fromBeginning: true });
+
+  const warnings: string[] = [];
+  const handled: string[] = [];
+  let unknownDeliveries = 0;
+  const consumer = new KafkaConsumer(
+    raw,
+    { [URN]: (envelope) => void handled.push(envelope.meta.id) },
+    {
+      maxTries: 3,
+      onWarn: (message) => void warnings.push(message),
+      onError: (error) => {
+        if (error instanceof Error && error.name === "UnknownUrnError") unknownDeliveries += 1;
+      },
+    },
+  );
+
+  try {
+    await consumer.run();
+    const publisher = KafkaPublisher.create(producer, work);
+    // An unmapped URN first, then a mapped one behind it: the second is only reached if the first does not stall the partition.
+    await publisher.publish("urn:babel:orders:unmapped", { order_id: 1 }, { traceId: "trace-it-unknown" });
+    const second = await publisher.publish(URN, { order_id: 2 }, { traceId: "trace-it-next" });
+
+    await waitFor(() => handled.includes(second), "the record behind the unknown URN");
+    assert.equal(unknownDeliveries, 3, "delivered exactly maxTries times");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /reason=unknown_urn /);
+    assert.match(warnings[0]!, /trace_id=trace-it-unknown /);
+    assert.match(warnings[0]!, new RegExp(`queue=${work}`));
+  } finally {
+    await raw.stop();
+    await raw.disconnect();
+    await producer.disconnect();
+  }
+});
+
+test("a failing handler with no retry tiers and no DLQ ends at maxTries with one exhausted warning and the partition advances (ADR-0044)", { skip: SKIP }, async () => {
+  const suffix = randomUUID().replace(/-/g, "").slice(0, 8);
+  const work = `bq-it-exhausted-${suffix}`;
+  const client = await newClient();
+  await createTopics(client, [work]);
+
+  const producer = client.producer();
+  const raw = client.consumer({ groupId: `bq-it-group-${suffix}` });
+  await producer.connect();
+  await raw.connect();
+  await raw.subscribe({ topics: [work], fromBeginning: true });
+
+  const warnings: string[] = [];
+  const handled: string[] = [];
+  let failures = 0;
+  const consumer = new KafkaConsumer(
+    raw,
+    {
+      [URN]: (envelope) => {
+        if (envelope.trace_id === "trace-it-failing") {
+          failures += 1;
+          throw new Error("boom");
+        }
+        handled.push(envelope.meta.id);
+      },
+    },
+    { maxTries: 3, onWarn: (message) => void warnings.push(message), onError: () => undefined },
+  );
+
+  try {
+    await consumer.run();
+    const publisher = KafkaPublisher.create(producer, work);
+    await publisher.publish(URN, { order_id: 1 }, { traceId: "trace-it-failing" });
+    const second = await publisher.publish(URN, { order_id: 2 }, { traceId: "trace-it-next" });
+
+    await waitFor(() => handled.includes(second), "the record behind the failing one");
+    assert.equal(failures, 3, "delivered exactly maxTries times");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /reason=exhausted /);
+    assert.match(warnings[0]!, /trace_id=trace-it-failing /);
+    assert.match(warnings[0]!, new RegExp(`queue=${work}`));
+  } finally {
+    await raw.stop();
+    await raw.disconnect();
+    await producer.disconnect();
+  }
+});
+
+test("a failing handler with a DLQ but no retry tiers is redelivered in place up to maxTries, then dead-lettered (ADR-0044)", { skip: SKIP }, async () => {
+  const suffix = randomUUID().replace(/-/g, "").slice(0, 8);
+  const work = `bq-it-dlqonly-${suffix}`;
+  const topology = new RetryTopics(work, []);
+  const dlq = topology.dlqTopic!;
+  const client = await newClient();
+  await createTopics(client, [work, dlq]);
+
+  const producer = client.producer();
+  const raw = client.consumer({ groupId: `bq-it-group-${suffix}` });
+  await producer.connect();
+  await raw.connect();
+  await raw.subscribe({ topics: [work], fromBeginning: true });
+  const dead = await collect(client, dlq);
+
+  const handled: string[] = [];
+  let failures = 0;
+  const consumer = new KafkaConsumer(
+    raw,
+    {
+      [URN]: (envelope) => {
+        if (envelope.trace_id === "trace-it-failing") {
+          failures += 1;
+          // nothing may be in the DLQ before the last allowed delivery
+          assert.equal(dead.records.length, 0, "dead-lettered before maxTries deliveries");
+          throw new Error("boom");
+        }
+        handled.push(envelope.meta.id);
+      },
+    },
+    { producer, retryTopics: topology, maxTries: 3, onError: () => undefined },
+  );
+
+  try {
+    await consumer.run();
+    const publisher = KafkaPublisher.create(producer, work);
+    await publisher.publish(URN, { order_id: 1 }, { traceId: "trace-it-failing" });
+    const second = await publisher.publish(URN, { order_id: 2 }, { traceId: "trace-it-next" });
+
+    await waitFor(() => dead.records.length >= 1 && handled.includes(second), "the DLQ record and the record behind the failing one");
+    assert.equal(failures, 3, "delivered exactly maxTries times");
+    assert.equal(dead.records.length, 1);
+    const record = JSON.parse(dead.records[0]!.message.value!.toString("utf8")) as { trace_id: string; dead_letter: { reason: string; original_queue: string } };
+    assert.equal(record.dead_letter.reason, "failed");
+    assert.equal(record.dead_letter.original_queue, work);
+    assert.equal(record.trace_id, "trace-it-failing");
+  } finally {
+    await dead.stop();
+    await raw.stop();
+    await raw.disconnect();
+    await producer.disconnect();
+  }
+});

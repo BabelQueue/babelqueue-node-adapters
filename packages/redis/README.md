@@ -94,8 +94,16 @@ const consumer = new RedisConsumer(client, "orders", handlers, {
   removed from `:reserved`.
 - A release is one Lua script (`ZREM :reserved` + `ZADD :delayed`) that raises `attempts` by one and
   preserves every other key. Integers above 2^53 lose precision in that rewrite (`JSON.parse`).
+- **Retry delay.** A retry below `maxTries` (a failing handler, or an unknown URN under `fail`) is delayed by
+  `releaseDelay` (seconds, or a function of the delivered `attempts`), else by the `retryBackoff` / `retryBackoffMultiplier` /
+  `retryBackoffMax` / `retryJitter` backoff, else, on the legacy layout, by `retryAfter` (default 90 s): the legacy
+  layout has no delayed set, so the retry is held under a new `:processing` deadline and the sweep returns it. The delay
+  is the first of these that is greater than 0: a step that is 0, unset or throws is skipped (`releaseDelay: 0` falls
+  through to the backoff, then to `retryAfter`). The legacy retry is immediate only with `retryAfter` null or 0 and no
+  positive `releaseDelay` / backoff. The zset layout retries immediately unless a positive delay is configured.
 - **`deadLetterQueue: null`** disables the dead-letter of an **exhausted** message and of an **unknown URN**
-  only (they are dropped; `unknownUrn: "dead_letter"` degrades to `delete`). A **poison** body (not JSON, not a
+  only: they are acknowledged and dropped, each with one warning through `onWarn` (`reason=exhausted`,
+  `unknown_urn` or, for `unknownUrn: "dead_letter"`, `dead_letter_disabled`; ADR-0044). A **poison** body (not JSON, not a
   valid envelope, not valid UTF-8, a non-numeric `attempts`) is still dead-lettered as the ADR-0035 record in
   every configuration (ADR-0037 decision 5): to the configured `deadLetterQueue` key, and with `null` to the
   default DLQ.

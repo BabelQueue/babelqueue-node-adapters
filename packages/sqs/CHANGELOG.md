@@ -9,6 +9,21 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-05
+
+Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape is poison (ADR-0045).
+
+### Changed
+- **The `dead_letter` unknown-URN strategy with no DLQ is a logged terminal drop (ADR-0044).** With `unknownUrn:
+  "dead_letter"` and no `deadLetterQueueUrl` the consumer deleted the message without a trace. It still never writes and
+  still deletes, but now writes exactly one warning through the new `onWarn` option (default `console.warn`):
+  `BabelQueue: terminal drop, no dead-letter queue is configured: reason=dead_letter_disabled meta_id=... trace_id=...
+  queue=orders attempts=2`. Not written when a `deadLetterQueueUrl` is set, for `unknownUrn: "delete"`, or for the paths
+  SQS owns (visibility expiry and `RedrivePolicy` for an exhausted handler, a `fail` unknown URN, and a poison or
+  version-gated body with no DLQ), which are not terminal drops. No wire or envelope change (`schema_version` stays 1).
+- A throwing `onWarn` never reaches the settle path: the warning is written inside a guard, so the delivery is still
+  acked / committed / accepted / deleted.
+
 ## [1.6.0] - 2026-11-11
 
 ### Added

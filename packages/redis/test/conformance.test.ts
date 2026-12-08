@@ -10,7 +10,7 @@ import type { Envelope } from "@babelqueue/core";
 import type { Redis } from "ioredis";
 
 import { ConformanceResults } from "../../../test-support/results.js";
-import { RedisPublisher, RedisQueue, ZSET_KEY_PREFIX, zsetKeys } from "../src/index.js";
+import { RedisConsumer, RedisPublisher, RedisQueue, ZSET_KEY_PREFIX, zsetKeys } from "../src/index.js";
 import type { Reservation, RedisQueueOptions } from "../src/index.js";
 import { FakeRedis } from "./fake-redis.js";
 import { asClient, cleanup, tryConnect, uniqueQueue } from "./redis-live.js";
@@ -84,18 +84,25 @@ interface Expect extends State {
   dlq_notify_count?: number;
   other_layout_dlq_count?: number;
   tokens_distinct?: boolean;
+  /** `terminal` only: exactly one warning record, with this `reason` (ADR-0044 decision 2). */
+  logged?: { reason: string };
 }
 
 type ReservationRef = string | { token: string; raw: string };
 
 interface Step {
-  op: "push_delayed" | "migrate" | "reserve" | "release" | "ack" | "sweep" | "dead_letter";
+  op: "push_delayed" | "migrate" | "reserve" | "release" | "ack" | "sweep" | "dead_letter" | "terminal";
   now?: number;
   delay?: number;
   body?: string;
   as?: string;
   reservation?: ReservationRef;
   reason?: "failed" | "poison";
+  /** `terminal` (ADR-0044): what makes the consumer end the message, and the consumer's max-tries setting. */
+  trigger?: "handler_fails" | "unknown_urn";
+  max_attempts?: number;
+  dead_letter?: boolean;
+  on_unknown_urn?: string;
   expect?: Expect;
 }
 
@@ -281,12 +288,48 @@ class Harness {
       case "ack":
         await this.queue.ack(this.reservationOf(step.reservation as ReservationRef));
         break;
+      case "terminal":
+        await this.terminal(step);
+        break;
       case "dead_letter":
         // `reason: "poison"` is the ADR-0035 poison dead-letter (the consumer's path for a `poison` reserve outcome).
         await this.queue.deadLetter(this.reservationOf(step.reservation as ReservationRef), undefined, step.reason === "poison");
         break;
     }
     if (step.expect !== undefined) await this.verify(step.expect);
+  }
+
+  /**
+   * The `terminal` op (conformance 1.13.0, ADR-0044): the REAL consumer path settles the reservation with the DLQ OFF
+   * (`deadLetterQueue: null`) and `max_attempts` as its max-tries, after a handler that always throws or with no
+   * handler for the URN under `on_unknown_urn`; exactly one warning with the expected `reason`, carrying the body's
+   * `meta.id`, `trace_id` and the queue name, is captured.
+   */
+  private async terminal(step: Step): Promise<void> {
+    assert.equal(step.dead_letter, false, "terminal: dead_letter is always false");
+    const reservation = this.reservationOf(step.reservation as ReservationRef);
+    const envelope = JSON.parse(reservation.raw) as Envelope;
+    const captured: string[] = [];
+    const handlers = step.trigger === "handler_fails"
+      ? { [envelope.job]: () => { throw new Error("handler fails"); } }
+      : {};
+    const consumer = new RedisConsumer(asClient(this.client), this.name, handlers, {
+      layout: this.c.layout,
+      clock: () => this.now,
+      deadLetterQueue: null,
+      maxTries: step.max_attempts as number,
+      unknownUrn: step.on_unknown_urn ?? "fail",
+      onWarn: (message) => captured.push(message),
+    });
+    await consumer.handle(reservation);
+    const logged = step.expect?.logged;
+    assert.ok(logged, "terminal: expect.logged is required");
+    const matching = captured.filter((message) => message.includes(`reason=${logged.reason}`));
+    assert.equal(captured.length, 1, `terminal: exactly one warning, got ${JSON.stringify(captured)}`);
+    assert.equal(matching.length, 1, `terminal: warning with reason=${logged.reason}`);
+    for (const needle of [envelope.meta.id, envelope.trace_id, this.name]) {
+      assert.ok(captured[0]!.includes(needle), `terminal: the warning contains ${needle}`);
+    }
   }
 
   async verify(expect: Expect): Promise<void> {

@@ -9,6 +9,27 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-05
+
+Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape is poison (ADR-0045).
+
+### Changed
+- **An unknown URN under `fail` no longer loops (ADR-0044).** The consumer used to leave such a delivery unacked and
+  throw, so the broker redelivered it without end. It is now counted like a failing handler: `onError` receives the
+  `UnknownUrnError`, the envelope is republished with `attempts + 1` and the original acked, until `maxTries`
+  (default 3) is reached; then it is dead-lettered to `<queue>.dlq` with `reason: "unknown_urn"` or, with
+  `deadLetterQueue: null`, acked and dropped (below). `handle()` / `poll()` no longer throw `UnknownUrnError`.
+- **A terminal drop with the DLQ off is no longer silent (ADR-0044).** With `deadLetterQueue: null`, an exhausted handler
+  failure, an unknown URN at the cap, `unknownUrn: "dead_letter"` and a body that is not an envelope were acked and
+  dropped without a trace. Each now writes exactly one warning through the new `onWarn` option (default
+  `console.warn`): `BabelQueue: terminal drop, the dead-letter queue is off: reason=exhausted meta_id=... trace_id=...
+  queue=orders attempts=3`, with `reason` `exhausted`, `unknown_urn` or `dead_letter_disabled` (the `dead_letter`
+  strategy and a non-envelope body, which never write while the DLQ is off); `meta_id` / `trace_id` are empty for a body
+  that is not an envelope and `attempts` is left out when unknown. A retry below the cap, `delete` and `release` do not
+  warn. `TerminalDropReason` is exported. No wire or envelope change (`schema_version` stays 1).
+- A throwing `onWarn` never reaches the settle path: the warning is written inside a guard, so the delivery is still
+  acked / committed / accepted / deleted.
+
 ## [1.4.0] - 2026-11-11
 
 ### Added

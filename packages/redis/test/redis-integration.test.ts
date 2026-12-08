@@ -571,3 +571,107 @@ live("legacy: the default DLQ stays the bare <q>.dlq with no notify list", async
   assert.equal(await client.llen(`${name}.dlq:notify`), 0);
   assert.equal(await client.llen(zsetKeys(`${name}.dlq`).ready), 0);
 });
+
+// --- retry delay: a legacy retry below the cap is held under a deadline, the sweep returns it -----------------
+
+live("legacy: a failing handler's retry is re-armed in place under floor(now) + retryAfter and returned by the sweep", async (client, name) => {
+  const clock = { now: 1000 };
+  const seen: number[] = [];
+  let fail = true;
+  const handlers: BabelHandlers = {
+    [URN]: (envelope) => {
+      seen.push(envelope.attempts);
+      if (fail) throw new Error("boom");
+    },
+  };
+  const consumer = new RedisConsumer(asClient(client), name, handlers, {
+    maxTries: 3,
+    retryAfter: 30,
+    blockTimeout: 0,
+    clock: () => clock.now,
+    onError: () => undefined,
+  });
+  await client.rpush(name, body(0));
+
+  assert.equal(await consumer.poll(), true);
+  assert.deepEqual(seen, [0]);
+  assert.equal(await client.llen(name), 0, "not put straight back on the ready list");
+  const held = await client.lrange(`${name}:processing`, 0, -1);
+  assert.equal(held.length, 1, "held on :processing");
+  assert.equal((JSON.parse(held[0]!) as Envelope).attempts, 1, "the retry carries attempts + 1");
+  const deadlines = await client.zrange(`${name}:processing:deadlines`, 0, -1, "WITHSCORES");
+  assert.equal(deadlines.length, 2, "exactly one deadline member (the old one is gone)");
+  assert.match(deadlines[0]!, /^[0-9a-f]{32}:/);
+  assert.equal(deadlines[0]!.slice(33), held[0], "the deadline member is <token>:<body> (section 1.7)");
+  assert.equal(Number(deadlines[1]), 1030);
+
+  clock.now = 1029;
+  assert.equal(await consumer.poll(), false, "nothing is due before the deadline");
+  assert.deepEqual(seen, [0]);
+
+  clock.now = 1031;
+  fail = false;
+  assert.equal(await consumer.poll(), true, "the sweep returned it and it was delivered again");
+  assert.deepEqual(seen, [0, 1]);
+  assert.equal(await client.llen(`${name}:processing`), 0);
+  assert.equal(await client.zcard(`${name}:processing:deadlines`), 0);
+});
+
+live("legacy: with retryAfter null and no backoff the retry goes straight back to the ready list", async (client, name) => {
+  const seen: number[] = [];
+  const consumer = new RedisConsumer(asClient(client), name, { [URN]: (envelope) => { seen.push(envelope.attempts); throw new Error("boom"); } }, {
+    maxTries: 3,
+    retryAfter: null,
+    blockTimeout: 0,
+    onError: () => undefined,
+  });
+  await client.rpush(name, body(0));
+  await consumer.poll();
+  assert.equal(await client.llen(name), 1);
+  assert.equal(await client.llen(`${name}:processing`), 0);
+  await consumer.poll();
+  await consumer.poll();
+  assert.deepEqual(seen, [0, 1, 2], "burned within the same instant, as configured");
+});
+
+live("legacy: the retry backoff schedules each attempt, and the cap still dead-letters", async (client, name) => {
+  const clock = { now: 5000 };
+  const seen: number[] = [];
+  const consumer = new RedisConsumer(asClient(client), name, { [URN]: (envelope) => { seen.push(envelope.attempts); throw new Error("boom"); } }, {
+    maxTries: 3,
+    retryBackoff: 10,
+    retryBackoffMultiplier: 2,
+    blockTimeout: 0,
+    clock: () => clock.now,
+    onError: () => undefined,
+  });
+  await client.rpush(name, body(0));
+  await consumer.poll(); // attempt 1 fails: d(1) = 10 s
+  assert.equal(Number((await client.zrange(`${name}:processing:deadlines`, 0, -1, "WITHSCORES"))[1]), 5010);
+  clock.now = 5011;
+  await consumer.poll(); // attempt 2 fails: d(2) = 20 s
+  assert.equal(Number((await client.zrange(`${name}:processing:deadlines`, 0, -1, "WITHSCORES"))[1]), 5031);
+  clock.now = 5032;
+  await consumer.poll(); // attempt 3 reaches maxTries: dead-lettered, never held again
+  assert.deepEqual(seen, [0, 1, 2]);
+  assert.equal(await client.llen(`${name}:processing`), 0);
+  assert.equal(await client.llen(`${name}.dlq`), 1);
+});
+
+live("legacy: releaseDelay 0 falls through to retryAfter (held under floor(now) + retryAfter, not put back at once)", async (client, name) => {
+  const clock = { now: 2000 };
+  const consumer = new RedisConsumer(asClient(client), name, { [URN]: () => { throw new Error("boom"); } }, {
+    maxTries: 3,
+    retryAfter: 45,
+    releaseDelay: 0,
+    blockTimeout: 0,
+    clock: () => clock.now,
+    onError: () => undefined,
+  });
+  await client.rpush(name, body(0));
+  await consumer.poll();
+  assert.equal(await client.llen(name), 0, "not back on the ready list at once");
+  const deadlines = await client.zrange(`${name}:processing:deadlines`, 0, -1, "WITHSCORES");
+  assert.equal(deadlines.length, 2);
+  assert.equal(Number(deadlines[1]), 2045);
+});

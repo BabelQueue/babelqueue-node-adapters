@@ -58,7 +58,10 @@ await consumer.run(() => true); // basic.get → process → ack, until you stop
 A successful handler `ack`s the message. A throwing handler republishes the envelope with
 `attempts + 1` (at-least-once) up to `maxTries`, then dead-letters to `<queue>.dlq` with a
 `dead_letter` block. The consumer routes on `properties.type` (falling back to the body URN).
-Unknown-URN strategy is one of `fail` / `delete` / `release` / `dead_letter`. `poll()` and
+Unknown-URN strategy is one of `fail` / `delete` / `release` / `dead_letter`; `fail` is counted like a failing
+handler (bounded by `maxTries`, never redelivered without end). With `deadLetterQueue: null` an exhausted
+delivery, an unknown URN at the cap, the `dead_letter` strategy and a non-envelope body are acked and dropped with
+one warning through `onWarn` (`reason=exhausted|unknown_urn|dead_letter_disabled`, ADR-0044). `poll()` and
 `handle(message)` are exposed for testing.
 
 ## Contract mapping (§2)

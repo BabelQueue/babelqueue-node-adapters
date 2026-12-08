@@ -41,8 +41,23 @@
 
 import { randomBytes } from "node:crypto";
 
-import { annotate, BabelQueueError, EnvelopeCodec, UnknownUrnError, UnknownUrnStrategy } from "@babelqueue/core";
-import type { DeadLetterEvent, DeadLetterObserver, Envelope, HeaderCarrier, IncomingEnvelope } from "@babelqueue/core";
+import {
+  annotate,
+  BabelQueueError,
+  EnvelopeCodec,
+  retryBackoffBound,
+  retryBackoffDelay,
+  UnknownUrnError,
+  UnknownUrnStrategy,
+} from "@babelqueue/core";
+import type {
+  DeadLetterEvent,
+  DeadLetterObserver,
+  Envelope,
+  HeaderCarrier,
+  IncomingEnvelope,
+  RetryBackoffOptions,
+} from "@babelqueue/core";
 
 import { sanitizeHeaders } from "./headers.js";
 import { buildPoisonRecord } from "./poison-record.js";
@@ -220,6 +235,21 @@ if redis.call('ZREM', KEYS[3], ARGV[1] .. ':' .. ARGV[2]) == 1 then
 end
 return 0
 `,
+  /**
+   * KEYS=[q:processing, q:processing:deadlines] ARGV=[token, raw, body, deadline]. Re-arms a live reservation in place
+   * (section 1.7, "counted and re-armed"): the old element and its deadline member `<token>:<raw>` leave, `body` goes to
+   * the tail of `:processing` under the deadline member `<token>:<body>` scored `deadline`, and the ordinary sweep
+   * returns it to the ready list when that deadline passes. 1 if the reservation was live.
+   */
+  legacyRearm: `
+if redis.call('ZREM', KEYS[2], ARGV[1] .. ':' .. ARGV[2]) == 1 then
+  redis.call('LREM', KEYS[1], 1, ARGV[2])
+  redis.call('RPUSH', KEYS[1], ARGV[3])
+  redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1] .. ':' .. ARGV[3])
+  return 1
+end
+return 0
+`,
   /** KEYS=[q:processing, q:processing:deadlines, dlq] ARGV=[token, raw, body]. */
   legacyDeadLetter: `
 if redis.call('ZREM', KEYS[2], ARGV[1] .. ':' .. ARGV[2]) == 1 then
@@ -343,12 +373,13 @@ export interface RedisQueueOptions {
    * queue's layout (ADR-0043): legacy the bare list `<queue>.dlq`; zset the ready list `<keyPrefix><queue>.dlq`
    * (default `queues:<queue>.dlq`) plus one token on `<keyPrefix><queue>.dlq:notify` per record. A string is a **raw
    * Redis key**, used as given in both layouts (no prefix, no `:notify` token). `null` disables the dead-letter of an
-   * **exhausted** message and of an **unknown URN** only (they are dropped; `on_unknown_urn: dead_letter` degrades to
-   * `delete`). A **poison** body is still dead-lettered as the ADR-0035 record in every configuration
+   * **exhausted** message and of an **unknown URN** only: the consumer acknowledges and drops them (a terminal drop,
+   * ADR-0044) and writes one warning through `onWarn` carrying `reason` (`exhausted`, `unknown_urn`, or
+   * `dead_letter_disabled` for `on_unknown_urn: dead_letter`), `meta_id`, `trace_id`, `queue` and `attempts`. A **poison** body is still dead-lettered as the ADR-0035 record in every configuration
    * (broker-bindings §1.1, ADR-0037 decision 5): to the configured key, and with `null` to the default DLQ above.
    */
   deadLetterQueue?: string | null;
-  /** Receives the "reservation expired" warning (default `console.warn`). */
+  /** Receives the "reservation expired" and the terminal-drop warnings (default `console.warn`). */
   onWarn?: (message: string) => void;
 }
 
@@ -673,6 +704,24 @@ export class RedisQueue {
   }
 
   /**
+   * Legacy layout: hold a live reservation for `delay` seconds with `body` (the retry body) instead of putting it
+   * straight back on the ready list. There is no delayed set, so the reservation is re-armed in place under a deadline
+   * of `floor(now) + ceil(delay)`; the ordinary sweep returns it to `<queue>` when that deadline passes. False (plus a
+   * warning) if the reservation had already expired.
+   */
+  async rearm(reservation: LegacyReservation, body: string, delay: number): Promise<boolean> {
+    if (typeof delay !== "number" || !Number.isFinite(delay) || delay < 0) {
+      throw new BabelQueueError(`Invalid delay ${String(delay)}: must be a non-negative number of seconds.`);
+    }
+    const live = await this.run(
+      LUA.legacyRearm,
+      [this.processingKey, this.deadlinesKey],
+      [reservation.token, storedValue(reservation), body, String(this.nowSeconds() + Math.ceil(delay))],
+    );
+    return this.liveOrWarn(live, reservation);
+  }
+
+  /**
    * Write `body` (default: `raw`) to the dead-letter list and settle the reservation. With the dead-letter list
    * disabled (`deadLetterQueue: null`) the message is acknowledged and dropped — except a `poison` record, which is
    * always written, to the default DLQ (broker-bindings §1.1, ADR-0037 decision 5, ADR-0043).
@@ -933,17 +982,32 @@ export type BabelHandler = (envelope: Envelope, raw: string, headers: HeaderCarr
 export type BabelHandlers = Record<string, BabelHandler>;
 
 /** Options for {@link RedisConsumer}. */
-export interface RedisConsumerOptions extends RedisQueueOptions {
+export interface RedisConsumerOptions extends RedisQueueOptions, RetryBackoffOptions {
   /**
    * How long one {@link RedisConsumer.poll} waits for a message, in seconds (default 5). Legacy:
    * a sleep-poll (100 ms, doubling, capped at 1 s). Zset: `BLPOP` on `:notify` in slices of at most
    * 1 s, migrating between slices. `0` or less means one non-blocking attempt.
    */
   blockTimeout?: number;
-  /** Attempts before terminal dead-lettering (default 3). */
+  /** Attempts before terminal dead-lettering, or, with the DLQ off, the logged terminal drop (default 3). */
   maxTries?: number;
   /** Strategy for a URN with no handler (default `fail`). */
   unknownUrn?: string;
+  /**
+   * Seconds a retry below `maxTries` (a failing handler, or an unknown URN under `fail`) waits before it is delivered
+   * again: a number, or a function of the envelope's delivered `attempts` (0 on the first delivery, the same argument
+   * as `@babelqueue/sqs`'s `releaseDelay`). The delay is the first of these that is **greater than 0**
+   * (broker-bindings §1.7): this option, then the `retryBackoff` / `retryBackoffMultiplier` / `retryBackoffMax` /
+   * `retryJitter` backoff (inherited from {@link RetryBackoffOptions}: `d(n) = min(max, base * multiplier^(n-1))`,
+   * ADR-0034 section 9), then on the legacy layout `retryAfter` (the lease a failed message always had there: the
+   * reservation is re-armed under a deadline and the sweep returns it, so a transient failure cannot burn every try
+   * within milliseconds). A step that is 0, negative, unset or throws (the throw is reported to `onError`) is skipped,
+   * never final: `releaseDelay: 0` falls through to the backoff and then to `retryAfter`. The legacy retry is immediate
+   * (counted, back on the ready list) only with `retryAfter: null` and no positive delay from the first two steps. The
+   * zset layout, which has a delayed set, retries immediately unless a positive delay is configured. A delay is
+   * `ceil`ed to whole seconds, like every Redis delay (section 1.6).
+   */
+  releaseDelay?: number | ((attempts: number) => number);
   /** Called for a non-conformant message, an unmapped URN, or a throwing handler. */
   onError?: (error: unknown, envelope: IncomingEnvelope | null, raw: string) => void;
   /**
@@ -955,6 +1019,9 @@ export interface RedisConsumerOptions extends RedisQueueOptions {
    */
   deadLetterObserver?: DeadLetterObserver;
 }
+
+/** Why a message was dropped with the DLQ off (ADR-0044 decision 2). */
+export type TerminalDropReason = "exhausted" | "unknown_urn" | "dead_letter_disabled";
 
 /** Call the dead-letter observer without letting it affect settlement: a throw or a rejection is logged, not propagated. */
 function notifyDeadLetter(
@@ -1005,6 +1072,11 @@ export class RedisConsumer {
     private readonly handlers: BabelHandlers,
     private readonly options: RedisConsumerOptions = {},
   ) {
+    // Fail fast on an invalid backoff parameter instead of at the first failed message.
+    retryBackoffBound(options, 1);
+    if (options.retryJitter !== undefined && options.retryJitter !== "none" && options.retryJitter !== "full") {
+      throw new BabelQueueError(`retryJitter must be "none" or "full", got ${String(options.retryJitter)}.`);
+    }
     this.transport = new RedisQueue(client, queue, options);
     this.blockTimeout = options.blockTimeout ?? 5;
     this.maxTries = options.maxTries ?? 3;
@@ -1119,7 +1191,7 @@ export class RedisConsumer {
         await this.transport.ack(reservation);
         return;
       case UnknownUrnStrategy.DEAD_LETTER:
-        await this.deadLetter(envelope, reservation, "unknown_urn");
+        await this.deadLetter(envelope, reservation, "unknown_urn", undefined, undefined, "dead_letter_disabled");
         return;
       case UnknownUrnStrategy.RELEASE:
         await this.requeue(envelope, reservation);
@@ -1140,27 +1212,74 @@ export class RedisConsumer {
     // The counted attempt: the delivered attempts plus one for this delivery (ADR-0036 decision 8).
     const counted = (envelope.attempts ?? 0) + 1;
     if (counted < this.maxTries) {
-      await this.requeue(envelope, reservation);
+      const delay = this.retryDelay(reservation, counted, envelope);
+      await this.requeue(envelope, reservation, delay);
     } else {
       // An unknown URN dead-letters with its own reason, like Go and Python.
+      const unknown = error instanceof UnknownUrnError;
       await this.deadLetter(
         envelope,
         reservation,
-        error instanceof UnknownUrnError ? "unknown_urn" : "failed",
+        unknown ? "unknown_urn" : "failed",
         error,
         counted,
+        unknown ? "unknown_urn" : "exhausted",
       );
     }
   }
 
-  /** Give the message back with `attempts + 1` (at-least-once retry). */
-  private async requeue(envelope: Envelope, reservation: Reservation): Promise<void> {
+  /**
+   * The seconds a retry below the cap waits (see {@link RedisConsumerOptions.releaseDelay}; broker-bindings §1.7, "A
+   * failed handler: counted and re-armed"): the first of these that is **greater than 0**, a step that is 0, negative,
+   * not finite, unset or that throws being skipped — (1) `releaseDelay` (a function gets the delivered `attempts`, like
+   * `@babelqueue/sqs`; a throw is reported to `onError`), (2) the configured backoff `d(n)` for the counted attempt `n`,
+   * (3) on the legacy layout the `retryAfter` lease. `null` means "release at once, counted": only on the legacy layout
+   * with `retryAfter` null or 0 when (1) and (2) gave nothing (no positive wait exists, so nothing is held). A zset retry with no
+   * positive delay is due now (0).
+   */
+  private retryDelay(reservation: Reservation, counted: number, envelope: Envelope): number | null {
+    const positive = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
+    const explicit = this.options.releaseDelay;
+    if (explicit != null) {
+      try {
+        const value = typeof explicit === "function" ? explicit(envelope.attempts ?? 0) : explicit;
+        if (positive(value)) return value;
+      } catch (error) {
+        // A throwing `releaseDelay` must not abort the settlement: report it and fall through to the next step.
+        this.report(error, envelope, reservation.raw);
+      }
+    }
+    if (
+      this.options.retryBackoff !== undefined ||
+      this.options.retryBackoffMultiplier !== undefined ||
+      this.options.retryBackoffMax !== undefined ||
+      this.options.retryJitter !== undefined
+    ) {
+      const value = retryBackoffDelay(this.options, Math.max(1, Math.floor(counted)));
+      if (positive(value)) return value;
+    }
+    if (reservation.layout !== "legacy") return 0;
+    const lease = this.transport.retryAfter;
+    return lease !== null && lease > 0 ? lease : null;
+  }
+
+  /**
+   * Give the message back with `attempts + 1` (at-least-once retry), after `delay` seconds. Zset: released to
+   * `:delayed`. Legacy: a number re-arms the reservation in place (the sweep returns it, see {@link RedisQueue.rearm});
+   * `null` (nothing to wait for) puts it straight back on the ready list, counted. The `release` unknown-URN strategy
+   * passes no delay: it is an explicit immediate release.
+   */
+  private async requeue(envelope: Envelope, reservation: Reservation, delay: number | null = null): Promise<void> {
     if (reservation.layout === "zset") {
       // Default body: the raw message with only `attempts` raised, unknown keys preserved.
-      await this.transport.release(reservation, 0);
+      await this.transport.release(reservation, delay ?? 0);
       return;
     }
     const bumped: Envelope = { ...envelope, attempts: (envelope.attempts ?? 0) + 1 };
+    if (delay !== null) {
+      await this.transport.rearm(reservation, redisValue(bumped), delay);
+      return;
+    }
     await this.transport.release(reservation, 0, redisValue(bumped));
   }
 
@@ -1169,13 +1288,17 @@ export class RedisConsumer {
    * delivered attempts plus one for the current delivery, written to both `dead_letter.attempts` and the
    * record's top-level `attempts`, like Go and Python. A direct dead-letter that makes no retry decision
    * (`unknownUrn: dead_letter`) omits it and records the delivered value, which is informational.
+   *
+   * `dropReason` is the ADR-0044 reason of the warning written when the DLQ is off (`deadLetterQueue: null`) and the
+   * message is acknowledged and dropped instead of written.
    */
   private async deadLetter(
     envelope: Envelope,
     reservation: Reservation,
     reason: string,
-    error?: unknown,
-    counted?: number,
+    error: unknown,
+    counted: number | undefined,
+    dropReason: TerminalDropReason,
   ): Promise<void> {
     const attempts = counted ?? envelope.attempts ?? 0;
     const annotated = annotate({ ...envelope, attempts }, reason, envelope.meta?.queue ?? this.queue, {
@@ -1183,15 +1306,37 @@ export class RedisConsumer {
       error: error instanceof Error ? error.message : null,
       exception: error instanceof Error ? error.name : null,
     });
-    // `deadLetterQueue: null` makes the transport acknowledge and drop: nothing was written, so nothing is reported.
+    // `deadLetterQueue: null` makes the transport acknowledge and drop: nothing was written, so nothing is reported
+    // to the dead-letter observer, but the terminal drop is never silent (ADR-0044): one warning.
     const target = this.transport.deadLetterKey;
     const written = await this.transport.deadLetter(reservation, redisValue(annotated));
-    if (target !== null && written) {
+    if (target === null) {
+      if (written) this.warnTerminalDrop(dropReason, envelope, attempts);
+    } else if (written) {
       notifyDeadLetter(
         this.options.deadLetterObserver,
         { queue: envelope.meta?.queue ?? this.queue, deadLetterQueue: target, reason },
         this.warn,
       );
+    }
+  }
+
+  /**
+   * The terminal-drop warning (ADR-0044 decision 2): exactly one record through `onWarn`, text form
+   * `key=value` pairs; `attempts` is left out when unknown.
+   */
+  private warnTerminalDrop(reason: TerminalDropReason, envelope: Envelope, attempts: number | undefined): void {
+    const fields = [
+      `reason=${reason}`,
+      `meta_id=${envelope.meta?.id ?? ""}`,
+      `trace_id=${envelope.trace_id ?? ""}`,
+      `queue=${this.queue}`,
+    ];
+    if (attempts !== undefined) fields.push(`attempts=${attempts}`);
+    try {
+      this.warn(`BabelQueue: terminal drop, the dead-letter queue is off: ${fields.join(" ")}`);
+    } catch {
+      // a failing warning sink must never reach the settle path (a throw here would skip or unwind the settlement)
     }
   }
 
