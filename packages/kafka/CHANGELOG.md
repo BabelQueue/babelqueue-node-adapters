@@ -11,6 +11,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [1.7.0] - 2026-12-05
 
+Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape is poison (ADR-0045).
+
 ### Changed
 - **An unknown URN under `fail` no longer stalls the partition (ADR-0044).** The consumer used to throw without
   committing, so the record was redelivered without end. Deliveries are now counted per topic/partition/offset in the

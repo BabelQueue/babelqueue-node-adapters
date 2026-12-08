@@ -11,6 +11,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [1.7.0] - 2026-12-05
 
+Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape is poison (ADR-0045).
+
 ### Changed
 - **The `dead_letter` unknown-URN strategy with no DLQ is a logged terminal drop (ADR-0044).** With `unknownUrn:
   "dead_letter"` and no `deadLetterQueueUrl` the consumer deleted the message without a trace. It still never writes and

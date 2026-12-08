@@ -11,6 +11,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [1.5.0] - 2026-12-05
 
+Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape is poison (ADR-0045).
+
 ### Changed
 - **An unknown URN under `fail` no longer loops (ADR-0044).** The consumer used to leave such a delivery unacked and
   throw, so the broker redelivered it without end. It is now counted like a failing handler: `onError` receives the

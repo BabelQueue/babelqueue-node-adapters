@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [1.9.0] - 2026-12-05
 
+Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape is poison (ADR-0045).
+
 ### Changed
 - **A terminal drop with the DLQ off is no longer silent (ADR-0044).** With `deadLetterQueue: null`, an exhausted
   message (a handler that kept failing up to `maxTries`), an unknown URN under `unknownUrn: "fail"` that reached
