@@ -7,6 +7,22 @@ this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 The envelope wire format is versioned separately by `meta.schema_version`
 (currently **1**) — see the contract at [babelqueue.com](https://babelqueue.com).
 
+## [Unreleased]
+
+### Fixed
+- **Zset layout: a poison head no longer leaves a stray `:notify` wake-up token behind.** The reserve script `LPOP`ped
+  `<queue>:notify` only for a body it could decode and re-encode; a poison body (not JSON, `attempts` missing or not a
+  number, or a body that decodes but cannot be re-encoded) was moved to `:reserved` without consuming its token, so the
+  list kept a token for a head that no longer existed and a blocking consumer woke up for nothing. The poison branch now
+  pops the token exactly like the decodable one (broker-bindings section 1.1, ADR-0033 A1). No wire or envelope change
+  (`schema_version` stays 1).
+
+### Changed
+- Vendored conformance bumped to 1.14.0: the runner implements the new `retry` op and the `processing_json`, `ready_json`
+  and deadline `raw_json` expectations. `redis_layout.legacy_retry_delay` (12 cases) passes unchanged, and the 14
+  `pcall_poison` cases now also assert `notify: 0`. Until the conformance 1.14.0 release is tagged, CI's `fetch.sh --check`
+  for this package cannot download its asset.
+
 ## [1.9.0] - 2026-12-05
 
 Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape is poison (ADR-0045).
