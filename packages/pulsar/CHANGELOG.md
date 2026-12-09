@@ -9,8 +9,6 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
-Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change and no release needed. The `version_gate_pulsar` and `pulsar_exhaustion` runners follow the 1.13.0 rows (a single `outcome` per row; `outcome_no_writer` is gone).
-
 ## [1.7.0] - 2026-12-09
 
 Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape (`\ud800`) is poison (ADR-0045).
@@ -30,6 +28,10 @@ Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surroga
 - **A body that is not valid UTF-8 is poison.** It used to be decoded leniently (each bad byte became U+FFFD), so a corrupt
   body could turn into an accepted envelope. It is now decoded strictly and takes the poison path; the DLQ record keeps
   the original bytes (`raw_encoding: "base64"`, ADR-0035).
+
+### Tests
+
+- Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change. The `version_gate_pulsar` and `pulsar_exhaustion` runners follow the 1.13.0 rows (a single `outcome` per row; `outcome_no_writer` is gone).
 
 ## [1.6.0] - 2026-11-11
 

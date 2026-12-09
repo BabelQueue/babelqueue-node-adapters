@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-09
+
 ### Fixed
 - **Zset layout: a poison head no longer leaves a stray `:notify` wake-up token behind.** The reserve script `LPOP`ped
   `<queue>:notify` only for a body it could decode and re-encode; a poison body (not JSON, `attempts` missing or not a
