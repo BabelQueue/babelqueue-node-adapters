@@ -9,6 +9,20 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-09
+
+Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape (`\ud800`) is poison (ADR-0045).
+
+### Fixed
+- **A body that is not valid UTF-8 is poison.** It used to be decoded leniently (each bad byte became U+FFFD), so a corrupt
+  body could turn into an accepted envelope. It is now decoded strictly and takes the poison path; the DLQ record keeps
+  the original bytes (`raw_encoding: "base64"`, ADR-0035).
+- **A legacy double-encoded body holding a lone surrogate escape is poison.** The migration unwrap of a quoted JSON string
+  literal now checks the outer text for an unpaired surrogate escape first: an escape of the outer literal would otherwise
+  become a raw lone code unit of the inner text, which the decoder cannot see, and the body would be delivered. A string
+  body that already holds a raw lone surrogate code unit (what a default receiver hands over after parsing such a literal)
+  is poison as well, instead of being encoded to U+FFFD and delivered.
+
 ## [1.5.0] - 2026-11-11
 
 ### Added

@@ -14,6 +14,7 @@ import {
   type AsbSender,
   type BabelHandlers,
 } from "../src/index.js";
+import { hasLoneSurrogateEscape } from "../src/surrogate.js";
 import { publish as otelPublish } from "@babelqueue/core/otel";
 
 import { producerMessageId, recordingTracer } from "../../../test-support/otel.js";
@@ -474,6 +475,111 @@ test("a quoted JSON string that is not an envelope is not opened: it stays poiso
     assert.deepEqual(log, ["send", "complete"], quoted);
     assert.equal((JSON.parse(wireText(dlq.sent[0]!.body)) as { raw: string }).raw, quoted, "the record keeps the original (quoted) bytes");
   }
+});
+
+// --- strict UTF-8 and lone surrogates (ADR-0045) -------------------------------------------------
+
+/** The envelope JSON with `@@` in a string member (`data.note`), split around the placeholder. */
+function noteParts(): [string, string] {
+  const text = EnvelopeCodec.encode(EnvelopeCodec.make(URN, { note: "@@" }, { queue: "orders" }));
+  return text.split("@@") as [string, string];
+}
+
+/** Runs one body through a consumer with a DLQ sender and returns what the handler and the settlement saw. */
+async function consumeWithDlq(body: AsbReceivedMessage["body"]): Promise<{ handled: number; log: string[]; dlq: DlqSender }> {
+  const log: string[] = [];
+  const dlq = new DlqSender(log);
+  let handled = 0;
+  await new AsbConsumer(
+    loggingReceiver({ body, deliveryCount: 1 }, log),
+    { [URN]: () => { handled += 1; } },
+    { deadLetterSender: dlq, onError: () => undefined },
+  ).poll();
+  return { handled, log, dlq };
+}
+
+test("a body with a lone surrogate escape is poison, never delivered", async () => {
+  const [head, tail] = noteParts();
+  for (const escape of ["\\ud800", "\\udc00", "\\ud800\\u0041"]) {
+    const text = head + escape + tail;
+    for (const body of [Buffer.from(text, "utf8"), text]) {
+      const { handled, log, dlq } = await consumeWithDlq(body);
+      assert.equal(handled, 0, escape);
+      assert.deepEqual(log, ["send", "complete"], escape);
+      assert.equal((JSON.parse(wireText(dlq.sent[0]!.body)) as { dead_letter: { reason: string } }).dead_letter.reason, "poison");
+    }
+  }
+});
+
+test("a valid surrogate pair escape is still delivered", async () => {
+  const [head, tail] = noteParts();
+  const { handled, log } = await consumeWithDlq(Buffer.from(head + "\\ud83d\\ude00" + tail, "utf8"));
+  assert.equal(handled, 1);
+  assert.deepEqual(log, ["complete"]);
+});
+
+test("a body with an invalid UTF-8 byte is poison (not an envelope with U+FFFD) and the record carries the exact bytes", async () => {
+  const [head, tail] = noteParts();
+  const raw = Buffer.concat([Buffer.from(head), Buffer.from([0xff]), Buffer.from(tail)]);
+  const { handled, log, dlq } = await consumeWithDlq(raw);
+  assert.equal(handled, 0);
+  assert.deepEqual(log, ["send", "complete"]);
+  const record = JSON.parse(wireText(dlq.sent[0]!.body)) as { raw: string; raw_encoding: string; dead_letter: { reason: string } };
+  assert.equal(record.dead_letter.reason, "poison");
+  assert.equal(record.raw_encoding, "base64");
+  assert.deepEqual(Buffer.from(record.raw, "base64"), raw);
+});
+
+test("a legacy quoted body holding a lone surrogate escape is poison, whether the escape is the outer literal's or the inner text's", async () => {
+  const [head, tail] = noteParts();
+  const inner = head + "PLACEHOLDER" + tail;
+  const outerLiteral = JSON.stringify(inner);
+  const cases: Record<string, string> = {
+    // the outer literal's own `\ud800`: unwrapped it is a raw lone code unit of the inner text, with no escape left to see
+    "outer escape": outerLiteral.replace("PLACEHOLDER", "\\ud800"),
+    // an escaped backslash in the outer literal: the inner text carries the `\ud800` escape itself
+    "inner escape": outerLiteral.replace("PLACEHOLDER", "\\\\ud800"),
+  };
+  for (const [label, quoted] of Object.entries(cases)) {
+    assert.ok(quoted.startsWith('"'), label);
+    for (const body of [Buffer.from(quoted, "utf8"), quoted]) {
+      const { handled, log, dlq } = await consumeWithDlq(body);
+      assert.equal(handled, 0, label);
+      assert.deepEqual(log, ["send", "complete"], label);
+      assert.equal((JSON.parse(wireText(dlq.sent[0]!.body)) as { raw: string }).raw, quoted, `${label}: the record keeps the quoted bytes`);
+    }
+  }
+});
+
+test("a string body that already holds a raw lone surrogate code unit (a default receiver's parsed literal) is poison", async () => {
+  const [head, tail] = noteParts();
+  for (const unit of ["\ud800", "\udc00", "\ud800A"]) {
+    const { handled, log, dlq } = await consumeWithDlq(head + unit + tail);
+    assert.equal(handled, 0, JSON.stringify(unit));
+    assert.deepEqual(log, ["send", "complete"], JSON.stringify(unit));
+    assert.equal((JSON.parse(wireText(dlq.sent[0]!.body)) as { dead_letter: { reason: string } }).dead_letter.reason, "poison");
+  }
+  // a well-formed pair as a raw string is still delivered
+  const ok = await consumeWithDlq(head + "\ud83d\ude00" + tail);
+  assert.equal(ok.handled, 1);
+});
+
+test("hasLoneSurrogateEscape agrees with the core decoder (drift guard for the local copy)", () => {
+  const [head, tail] = noteParts();
+  const samples = ["\\ud800", "\\udc00", "\\ud800\\u0041", "\\uD800", "\\ud83d\\ude00", "\\uD83D\\uDE00", "\\\\ud800", "\\u00e9", "plain"];
+  for (const sample of samples) {
+    const text = head + sample + tail;
+    const decoded = EnvelopeCodec.accepts(EnvelopeCodec.decode(text));
+    assert.equal(hasLoneSurrogateEscape(text), !decoded, sample);
+  }
+});
+
+test("a legacy quoted body with a valid surrogate pair is still opened", async () => {
+  const [head, tail] = noteParts();
+  const quoted = JSON.stringify(head + "\\ud83d\\ude00" + tail);
+  const { handled, log } = await consumeWithDlq(Buffer.from(quoted, "utf8"));
+  assert.equal(handled, 1);
+  assert.deepEqual(log, ["complete"]);
 });
 
 test("a legacy double-encoded body whose content is a version-gated delivery is still settled by the gate, bytes untouched", async () => {

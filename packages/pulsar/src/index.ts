@@ -315,7 +315,12 @@ export interface PulsarConsumerOptions {
    * suffix.
    */
   queue?: string;
-  /** Receives the "message dropped" and "dead-letter write failed" warnings (default `console.warn`). */
+  /**
+   * Receives the terminal-drop warning (ADR-0044) and the "dead-letter write failed" warnings (default `console.warn`).
+   * The terminal drop is one record of `key=value` pairs, `reason=exhausted|unknown_urn|dead_letter_disabled meta_id=...
+   * trace_id=... queue=... attempts=...`; `meta_id` / `trace_id` are empty when the body is not an envelope, `attempts`
+   * is left out when unknown. A throwing sink never changes the settle outcome.
+   */
   onWarn?: (message: string) => void;
   /**
    * Called once per record written through {@link deadLetterProducer}, after the send succeeds (ADR-0039 section 5.1):
@@ -330,6 +335,17 @@ export interface PulsarConsumerOptions {
 
 /** What a retryable outcome is about: the reason written to `dead_letter.reason`. */
 type SettleKind = "failed" | "unknown_urn" | "poison";
+
+/** Why a delivery was acknowledged and dropped with no dead-letter producer (ADR-0044 decision 2). */
+export type TerminalDropReason = "exhausted" | "unknown_urn" | "dead_letter_disabled";
+
+/** The terminal-drop reason of a retry outcome that ran out of deliveries with dead-lettering off. */
+function dropReasonOf(kind: SettleKind): TerminalDropReason {
+  // A poison body here runs the same bounded retry path as a failing handler, so it is "exhausted" too (ADR-0044
+  // decision 2; the Java and .NET Pulsar consumers say the same). `dead_letter_disabled` is for what the SDK would
+  // have dead-lettered unconditionally: a version-gated body.
+  return kind === "unknown_urn" ? "unknown_urn" : "exhausted";
+}
 
 /** Default total number of deliveries (ADR-0036 decision 1). */
 export const DEFAULT_MAX_ATTEMPTS = 3;
@@ -378,8 +394,36 @@ function isReceiveTimeout(error: unknown): boolean {
   return /timeout/i.test(message);
 }
 
-function decodePayload(data: Buffer | string): string {
-  return typeof data === "string" ? data : data.toString("utf8");
+/**
+ * The body as text, or `null` when its bytes are not valid UTF-8 (a lenient decode would swap the bad bytes for U+FFFD
+ * and could turn a corrupt body into an accepted envelope; ADR-0045). The BOM is kept, so it fails the JSON parse.
+ */
+function decodePayload(data: Buffer | string): string | null {
+  if (typeof data === "string") return data;
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  } catch {
+    return null;
+  }
+}
+
+/** The `meta.id` / `trace_id` of a body when it is a JSON object carrying them as strings, else empty strings. */
+function bodyIdentifiers(data: Buffer | string): { metaId: string; traceId: string } {
+  const none = { metaId: "", traceId: "" };
+  const text = decodePayload(data);
+  if (text === null) return none;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return none;
+    const record = parsed as { meta?: unknown; trace_id?: unknown };
+    const meta = record.meta !== null && typeof record.meta === "object" ? (record.meta as { id?: unknown }) : {};
+    return {
+      metaId: typeof meta.id === "string" ? meta.id : "",
+      traceId: typeof record.trace_id === "string" ? record.trace_id : "",
+    };
+  } catch {
+    return none;
+  }
 }
 
 /**
@@ -499,7 +543,9 @@ export class PulsarConsumer {
     }
 
     const redeliveryCount = typeof message.getRedeliveryCount === "function" ? message.getRedeliveryCount() : 0;
-    const envelope = EnvelopeCodec.decode(decodePayload(message.getData()));
+    // A body that is not valid UTF-8 is poison like any undecodable one (ADR-0045): `{}` fails accepts() below.
+    const text = decodePayload(message.getData());
+    const envelope: IncomingEnvelope = text === null ? {} : EnvelopeCodec.decode(text);
 
     // routing: the bq-job property wins; the body's URN is the fallback. A body with no URN is
     // still rejected below, whatever bq-job says.
@@ -570,7 +616,7 @@ export class PulsarConsumer {
   private async settleVersionGated(message: PulsarReceivedMessage): Promise<void> {
     const producer = this.options.deadLetterProducer;
     if (producer === undefined) {
-      this.warn("babelqueue: dropped a version-gated Apache Pulsar message (dead-lettering is off).");
+      this.warnTerminalDrop("dead_letter_disabled", bodyIdentifiers(message.getData()), null, undefined);
       await this.consumer.acknowledge(message);
       return;
     }
@@ -617,10 +663,53 @@ export class PulsarConsumer {
       await this.deadLetter(producer, kind, counted, envelope, message, error);
       return;
     }
-    this.warn(
-      `babelqueue: dropped a ${kind} Apache Pulsar message after ${counted} of ${this.maxAttempts} deliveries (dead-lettering is off).`,
+    this.warnTerminalDrop(
+      dropReasonOf(kind),
+      envelope !== null ? { metaId: envelope.meta?.id ?? "", traceId: envelope.trace_id ?? "" } : bodyIdentifiers(message.getData()),
+      envelope,
+      counted,
     );
     await this.consumer.acknowledge(message);
+  }
+
+  /**
+   * The terminal-drop warning (ADR-0044 decision 2): exactly one record through `onWarn`, as `key=value` pairs;
+   * `meta_id` / `trace_id` are empty when the body is not an envelope, `attempts` is left out when unknown. A failing
+   * warning sink is swallowed: it must never unwind the settlement (the caller acknowledges right after).
+   */
+  private warnTerminalDrop(
+    reason: TerminalDropReason,
+    ids: { metaId: string; traceId: string },
+    envelope: Envelope | null,
+    attempts: number | undefined,
+  ): void {
+    const fields = [
+      `reason=${reason}`,
+      `meta_id=${ids.metaId}`,
+      `trace_id=${ids.traceId}`,
+      `queue=${this.dropQueue(envelope)}`,
+    ];
+    if (attempts !== undefined) fields.push(`attempts=${attempts}`);
+    try {
+      this.warn(`BabelQueue: terminal drop, no dead-letter producer is configured: ${fields.join(" ")}`);
+    } catch {
+      // a failing warning sink must never reach the settle path
+    }
+  }
+
+  /** The source queue of a drop (there is no dead-letter producer): the envelope's `meta.queue`, else the configured queue, else the topic. */
+  private dropQueue(envelope: Envelope | null): string {
+    if (envelope?.meta?.queue) return envelope.meta.queue;
+    if (this.options.queue) return this.options.queue;
+    let topic = this.options.topic;
+    if (!topic) {
+      try {
+        topic = this.consumer.getTopic?.();
+      } catch {
+        topic = undefined;
+      }
+    }
+    return topic ? topicName(topic) : "";
   }
 
   /**
