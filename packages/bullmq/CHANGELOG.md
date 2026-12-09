@@ -6,6 +6,8 @@ All notable changes to `@babelqueue/bullmq` are documented here. The format foll
 
 ## [Unreleased]
 
+Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change and no release needed.
+
 ## [1.4.0] - 2026-11-11
 
 ### Added

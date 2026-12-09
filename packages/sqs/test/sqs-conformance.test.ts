@@ -45,7 +45,7 @@ interface VersionGateCase {
   dead_letter: "on" | "off";
   dlq_write?: "ok" | "fails";
   bq_attempts?: string;
-  expect: { outcome: "ack" | "dlq_raw" | "unsettled" | "native"; record?: string; outcome_no_writer?: string };
+  expect: { outcome: "ack" | "dlq_raw" | "unsettled" | "native"; record?: string };
 }
 
 interface GoldenAttr {
@@ -263,8 +263,8 @@ test("sqs conformance: version_gate_sqs settles on the first delivery, undecoded
 
   for (const [index, c] of section.cases.entries()) {
     await results.run("version_gate_sqs", ConformanceResults.caseId("version_gate_sqs", c, index), async () => {
-      // `dead_letter: off` means no DLQ queue URL exists in this consumer, so the no-writer outcome applies.
-      const outcome = c.dead_letter === "off" ? (c.expect.outcome_no_writer ?? c.expect.outcome) : c.expect.outcome;
+      // `dead_letter: off` means no DLQ queue URL exists in this consumer, so the row's own outcome applies (no DLQ write is attempted).
+      const outcome = c.expect.outcome;
 
       for (const incoming of section.incoming_bodies) {
         const attributes: Record<string, { DataType: string; StringValue: string }> = {
