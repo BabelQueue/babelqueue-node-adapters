@@ -264,7 +264,8 @@ return 0
    * is poison (`reserved == job`), `'0'` a delivered body. Nothing after the LPOP may raise, so the
    * re-encode is guarded too: lua-cjson decodes `1e999` / `NaN` / `Infinity` but refuses to encode
    * them, and a bare `cjson.encode` here would lose the already-popped message (broker-bindings
-   * section 1.1, ADR-0033 A1). An unencodable body takes the poison path.
+   * section 1.1, ADR-0033 A1). An unencodable body takes the poison path. Both branches consume the popped message's
+   * `:notify` wake-up token (conformance 1.14.0 `pcall_poison`): a poison head must not leave a stray token behind.
    */
   zsetReserve: `
 local job = redis.call('LPOP', KEYS[1])
@@ -280,6 +281,7 @@ if ok and type(decoded) == 'table' and type(decoded['attempts']) == 'number' the
   end
 end
 redis.call('ZADD', KEYS[2], ARGV[1], job)
+redis.call('LPOP', KEYS[3])
 return {job, job, '1'}
 `,
   /** KEYS=[source zset, q, q:notify] ARGV=[floor(now), batch]. Returns the count moved. */

@@ -136,7 +136,7 @@ test("with dead-lettering off the 3rd delivery is acknowledged and dropped with 
   assert.equal(await deliveriesUntilAck(consumer, client), 3);
   assert.equal(client.nacked, 2);
   assert.equal(warnings.length, 1);
-  assert.match(warnings[0] as string, /dropped a failed/);
+  assert.match(warnings[0] as string, /^BabelQueue: terminal drop, .*reason=exhausted /);
 });
 
 test("an unmapped URN without a hook is bounded and dead-lettered with reason unknown_urn", async () => {
@@ -309,7 +309,7 @@ test("poison with dead-lettering off takes the bounded retry, then a drop", asyn
   const consumer = sharedConsumer(client, failing, { onWarn: (w) => warnings.push(w) });
   assert.equal(await deliveriesUntilAck(consumer, client), 3);
   assert.equal(client.nacked, 2);
-  assert.match(warnings[0] as string, /dropped a poison/);
+  assert.match(warnings[0] as string, /^BabelQueue: terminal drop, .*reason=exhausted /);
 });
 
 test("poison counts attempts from bq-attempts and the redelivery count, not from the body", async () => {
@@ -448,7 +448,7 @@ test("poison with dead-lettering off is retried byte for byte with bq-attempts +
   assert.deepEqual((topic.sent[0] as PulsarProducerMessage).data, raw, "body bytes untouched");
   assert.equal((topic.sent[0] as PulsarProducerMessage).properties?.["bq-attempts"], "1");
   assert.equal((topic.sent[1] as PulsarProducerMessage).properties?.["bq-attempts"], "2");
-  assert.match(warnings[0] as string, /dropped a poison/);
+  assert.match(warnings[0] as string, /^BabelQueue: terminal drop, .*reason=exhausted /);
 });
 
 test("a failed retry re-publish leaves the original negatively acknowledged and the next delivery retries again", async () => {
@@ -720,4 +720,166 @@ test("an undeclared subscriptionType is accepted with a retryProducer, a client 
 test("an unknown subscriptionType is rejected", () => {
   const client = new RedeliveringConsumer(new FakeMessage(bodyOf(0)));
   assert.throws(() => new PulsarConsumer(client, {}, { subscriptionType: "Nope" as never }), /Unknown subscriptionType "Nope"/);
+});
+
+// --- terminal drop with dead-lettering off (ADR-0044 decision 2) -------------------------
+
+/** The `key=value` pairs of a terminal-drop warning. */
+function dropFields(warning: string): Record<string, string> {
+  assert.match(warning, /^BabelQueue: terminal drop, no dead-letter producer is configured: reason=/);
+  const fields: Record<string, string> = {};
+  for (const pair of warning.slice(warning.indexOf("reason=")).split(" ")) {
+    const eq = pair.indexOf("=");
+    fields[pair.slice(0, eq)] = pair.slice(eq + 1);
+  }
+  return fields;
+}
+
+test("terminal drop: an exhausted handler logs reason=exhausted with meta_id, trace_id, queue and attempts", async () => {
+  const raw = bodyOf(0);
+  const env = EnvelopeCodec.decode(raw);
+  const client = new RedeliveringConsumer(new FakeMessage(raw));
+  const warnings: string[] = [];
+  await deliveriesUntilAck(sharedConsumer(client, failing, { onWarn: (w) => warnings.push(w) }), client);
+
+  assert.equal(warnings.length, 1);
+  const fields = dropFields(warnings[0] as string);
+  assert.equal(fields.reason, "exhausted");
+  assert.equal(fields.meta_id, (env.meta as { id: string }).id);
+  assert.equal(fields.trace_id, env.trace_id);
+  assert.equal(fields.queue, "orders");
+  assert.equal(fields.attempts, "3");
+});
+
+test("terminal drop: an unknown URN that reached maxAttempts logs reason=unknown_urn", async () => {
+  const client = new RedeliveringConsumer(new FakeMessage(bodyOf(0)));
+  const warnings: string[] = [];
+  await deliveriesUntilAck(sharedConsumer(client, {}, { onWarn: (w) => warnings.push(w) }), client);
+
+  assert.equal(warnings.length, 1);
+  const fields = dropFields(warnings[0] as string);
+  assert.equal(fields.reason, "unknown_urn");
+  assert.equal(fields.attempts, "3");
+  assert.notEqual(fields.meta_id, "");
+});
+
+test("terminal drop: a poison body with dead-lettering off logs reason=exhausted, ids from the body when it has them", async () => {
+  const raw = '{"trace_id":"t-1","meta":{"id":"m-1"},"attempts":0}'; // no identity: poison, but the ids are readable
+  const client = new RedeliveringConsumer(new FakeMessage(raw));
+  const warnings: string[] = [];
+  const consumer = sharedConsumer(client, {}, { queue: "orders", onWarn: (w) => warnings.push(w), onError: () => undefined });
+  await deliveriesUntilAck(consumer, client);
+
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(dropFields(warnings[0] as string), {
+    reason: "exhausted",
+    meta_id: "m-1",
+    trace_id: "t-1",
+    queue: "orders",
+    attempts: "3",
+  });
+});
+
+test("terminal drop: a non-JSON poison body has empty ids, and a version-gated body leaves attempts out", async () => {
+  const poisonClient = new RedeliveringConsumer(new FakeMessage("not-json"));
+  const warnings: string[] = [];
+  await deliveriesUntilAck(
+    sharedConsumer(poisonClient, {}, { topic: "persistent://public/default/orders", onWarn: (w) => warnings.push(w), onError: () => undefined }),
+    poisonClient,
+  );
+  assert.equal(warnings.length, 1);
+  const poison = dropFields(warnings[0] as string);
+  assert.equal(poison.reason, "exhausted");
+  assert.equal(poison.meta_id, "");
+  assert.equal(poison.trace_id, "");
+  assert.equal(poison.queue, "orders");
+
+  const gatedWarnings: string[] = [];
+  const gated = new RedeliveringConsumer(new FakeMessage(bodyOf(0), 0, { "bq-schema-version": "2" }));
+  await sharedConsumer(gated, {}, { onWarn: (w) => gatedWarnings.push(w), onError: () => undefined }).poll();
+  assert.equal(gated.acked, 1);
+  assert.equal(gatedWarnings.length, 1);
+  const fields = dropFields(gatedWarnings[0] as string);
+  assert.equal(fields.reason, "dead_letter_disabled");
+  assert.notEqual(fields.meta_id, "");
+  assert.ok(!("attempts" in fields), "attempts is unknown for a version-gated body");
+});
+
+test("terminal drop: a throwing onWarn never unwinds the settlement", async () => {
+  const client = new RedeliveringConsumer(new FakeMessage(bodyOf(2)));
+  await sharedConsumer(client, failing, { onWarn: () => { throw new Error("sink down"); } }).poll();
+  assert.equal(client.acked, 1);
+});
+
+test("terminal drop: nothing is logged when dead-lettering is on or while a retry is still due", async () => {
+  const warnings: string[] = [];
+  const retrying = new RedeliveringConsumer(new FakeMessage(bodyOf(0)));
+  await sharedConsumer(retrying, failing, { onWarn: (w) => warnings.push(w) }).poll();
+  assert.equal(retrying.nacked, 1);
+
+  const dead = new RedeliveringConsumer(new FakeMessage(bodyOf(2)));
+  await sharedConsumer(dead, failing, { deadLetterProducer: new FakeProducer(), onWarn: (w) => warnings.push(w) }).poll();
+  assert.equal(dead.acked, 1);
+  assert.deepEqual(warnings, []);
+});
+
+// --- strict UTF-8 and lone surrogates (ADR-0045) -------------------------------------------
+
+/** An accepted envelope body with `value` spliced raw into a string member (a Buffer so any bytes can be used). */
+function bodyWithRawNote(value: Buffer | string): Buffer {
+  const text = EnvelopeCodec.encode(EnvelopeCodec.make(URN, { note: "@@" }, { queue: "orders" }));
+  const [head, tail] = text.split("@@") as [string, string];
+  return Buffer.concat([Buffer.from(head), Buffer.from(value), Buffer.from(tail)]);
+}
+
+test("a lone surrogate escape in the body is poison, never delivered (the DLQ record keeps the bytes)", async () => {
+  for (const escape of ["\\ud800", "\\udc00", "\\ud800\\u0041"]) {
+    const raw = bodyWithRawNote(escape);
+    const client = new RedeliveringConsumer(new FakeMessage(raw));
+    const producer = new FakeProducer();
+    let handled = 0;
+    await sharedConsumer(client, { [URN]: () => void handled++ }, { deadLetterProducer: producer, onError: () => undefined }).poll();
+
+    assert.equal(handled, 0, escape);
+    assert.equal(client.acked, 1, escape);
+    const record = dlqRecord(producer);
+    assert.equal(record.dead_letter.reason, "poison", escape);
+    assert.equal(record.raw, raw.toString("utf8"), escape);
+  }
+});
+
+test("a valid surrogate pair escape is still delivered", async () => {
+  const client = new RedeliveringConsumer(new FakeMessage(bodyWithRawNote("\\ud83d\\ude00")));
+  let handled = 0;
+  await sharedConsumer(client, { [URN]: () => void handled++ }).poll();
+  assert.equal(handled, 1);
+});
+
+test("a body with an invalid UTF-8 byte is poison, not an envelope with U+FFFD, and the record carries the exact bytes", async () => {
+  const raw = bodyWithRawNote(Buffer.from([0xff]));
+  const client = new RedeliveringConsumer(new FakeMessage(raw));
+  const producer = new FakeProducer();
+  let handled = 0;
+  await sharedConsumer(client, { [URN]: () => void handled++ }, { deadLetterProducer: producer, onError: () => undefined }).poll();
+
+  assert.equal(handled, 0);
+  assert.equal(client.acked, 1);
+  assert.equal(client.nacked, 0, "poison is recorded at once, not retried");
+  const record = dlqRecord(producer);
+  assert.equal(record.dead_letter.reason, "poison");
+  assert.equal(record.raw_encoding, "base64");
+  assert.deepEqual(Buffer.from(record.raw as string, "base64"), raw);
+});
+
+test("a body with an invalid UTF-8 byte and dead-lettering off is retried, then dropped with reason=exhausted", async () => {
+  const client = new RedeliveringConsumer(new FakeMessage(bodyWithRawNote(Buffer.from([0xff]))));
+  const warnings: string[] = [];
+  let handled = 0;
+  await deliveriesUntilAck(
+    sharedConsumer(client, { [URN]: () => void handled++ }, { onWarn: (w) => warnings.push(w), onError: () => undefined }),
+    client,
+  );
+  assert.equal(handled, 0);
+  assert.equal(warnings.length, 1);
+  assert.equal(dropFields(warnings[0] as string).reason, "exhausted");
 });

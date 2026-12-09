@@ -11,12 +11,12 @@ import type { Redis } from "ioredis";
 
 import { ConformanceResults } from "../../../test-support/results.js";
 import { RedisConsumer, RedisPublisher, RedisQueue, ZSET_KEY_PREFIX, zsetKeys } from "../src/index.js";
-import type { Reservation, RedisQueueOptions } from "../src/index.js";
+import type { Reservation, RedisConsumerOptions, RedisQueueOptions } from "../src/index.js";
 import { FakeRedis } from "./fake-redis.js";
 import { asClient, cleanup, tryConnect, uniqueQueue } from "./redis-live.js";
 
 // The vendored canonical suite (synced from conformance/): the `redis` payload-identity block, the
-// `redis_layout` key names + 15 behavioural blocks, and the pure `redis_delay` score function.
+// `redis_layout` key names + the behavioural blocks, and the pure `redis_delay` score function.
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const dir = join(packageRoot, "test", "conformance");
 const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as Manifest;
@@ -54,6 +54,8 @@ interface ZsetEntry {
 interface DeadlineEntry {
   token?: string;
   raw?: string;
+  /** `retry` only (conformance 1.14.0): the re-armed body, compared as parsed JSON (the SDK's encoding is free). */
+  raw_json?: Json;
   member?: string;
   score: number | string;
 }
@@ -86,12 +88,15 @@ interface Expect extends State {
   tokens_distinct?: boolean;
   /** `terminal` only: exactly one warning record, with this `reason` (ADR-0044 decision 2). */
   logged?: { reason: string };
+  /** `retry` only (1.14.0): the `:processing` list / the ready list, each element parsed as JSON. */
+  processing_json?: Json[];
+  ready_json?: Json[];
 }
 
 type ReservationRef = string | { token: string; raw: string };
 
 interface Step {
-  op: "push_delayed" | "migrate" | "reserve" | "release" | "ack" | "sweep" | "dead_letter" | "terminal";
+  op: "push_delayed" | "migrate" | "reserve" | "release" | "ack" | "sweep" | "dead_letter" | "terminal" | "retry";
   now?: number;
   delay?: number;
   body?: string;
@@ -103,6 +108,9 @@ interface Step {
   max_attempts?: number;
   dead_letter?: boolean;
   on_unknown_urn?: string;
+  /** `retry` (1.14.0): the explicit failure delay and the fixed retry backoff, in seconds (absent or 0 = unset). */
+  release_delay?: number;
+  backoff?: number;
   expect?: Expect;
 }
 
@@ -291,6 +299,9 @@ class Harness {
       case "terminal":
         await this.terminal(step);
         break;
+      case "retry":
+        await this.retry(step);
+        break;
       case "dead_letter":
         // `reason: "poison"` is the ADR-0035 poison dead-letter (the consumer's path for a `poison` reserve outcome).
         await this.queue.deadLetter(this.reservationOf(step.reservation as ReservationRef), undefined, step.reason === "poison");
@@ -332,6 +343,36 @@ class Harness {
     }
   }
 
+  /**
+   * The `retry` op (conformance 1.14.0, ADR-0044 decision 6): the REAL consumer path settles the reservation BELOW the
+   * max-tries cap (`max_attempts`), with the clock pinned to `now`, the case's `retry_after` as the lease, `backoff` as
+   * a fixed retry delay (multiplier 1, no jitter, no cap) and `release_delay` as the explicit failure delay. The
+   * dead-letter queue is left at its default.
+   */
+  private async retry(step: Step): Promise<void> {
+    const reservation = this.reservationOf(step.reservation as ReservationRef);
+    const envelope = JSON.parse(reservation.raw) as Envelope;
+    const handlers = step.trigger === "handler_fails"
+      ? { [envelope.job]: () => { throw new Error("handler fails"); } }
+      : {};
+    const options: RedisConsumerOptions = {
+      layout: this.c.layout,
+      clock: () => this.now,
+      maxTries: step.max_attempts as number,
+      unknownUrn: step.on_unknown_urn ?? "fail",
+      onWarn: (message) => this.warnings.push(message),
+      onError: () => undefined,
+    };
+    if (this.c.retry_after !== undefined) options.retryAfter = this.c.retry_after;
+    if ((step.release_delay ?? 0) > 0) options.releaseDelay = step.release_delay as number;
+    if ((step.backoff ?? 0) > 0) {
+      options.retryBackoff = step.backoff as number;
+      options.retryBackoffMultiplier = 1;
+      options.retryJitter = "none";
+    }
+    await new RedisConsumer(asClient(this.client), this.name, handlers, options).handle(reservation);
+  }
+
   async verify(expect: Expect): Promise<void> {
     const layout = this.c.layout;
     const readyKey = layout === "zset" ? this.keys.ready : this.name;
@@ -354,6 +395,14 @@ class Harness {
       assert.equal(await this.client.llen(otherLayoutDlqKey), expect.other_layout_dlq_count, "other_layout_dlq_count");
     }
     if (expect.notify !== undefined) assert.equal(await this.client.llen(this.keys.notify), expect.notify, "notify tokens");
+    if (expect.ready_json !== undefined) {
+      const bodies = (await this.client.lrange(readyKey, 0, -1)).map((body) => JSON.parse(body) as Json);
+      assert.deepEqual(bodies, expect.ready_json, "ready list (parsed JSON)");
+    }
+    if (expect.processing_json !== undefined) {
+      const bodies = (await this.client.lrange(`${this.name}:processing`, 0, -1)).map((body) => JSON.parse(body) as Json);
+      assert.deepEqual(bodies, expect.processing_json, "processing list (parsed JSON)");
+    }
     if (expect.processing !== undefined) {
       assert.deepEqual(await this.client.lrange(`${this.name}:processing`, 0, -1), expect.processing, "processing list");
     }
@@ -401,6 +450,19 @@ function matchDeadlines(actual: Array<{ member: string; score: number }>, expect
       (candidate) => {
         if (candidate.score !== toScore(entry.score)) return false;
         if (entry.member !== undefined) return candidate.member === entry.member;
+        if (entry.raw_json !== undefined) {
+          // `<token>:<body>`: the 32-hex token is fixed-width, the body is compared as parsed JSON (1.14.0).
+          const match = /^([0-9a-f]{32}):(.*)$/s.exec(candidate.member);
+          if (match === null) return false;
+          try {
+            if (!isDeepStrictEqual(JSON.parse(match[2]!), entry.raw_json)) return false;
+          } catch {
+            return false;
+          }
+          if (entry.token !== "<any>" && match[1] !== entry.token) return false;
+          tokens.add(match[1]!);
+          return true;
+        }
         const raw = entry.raw as string;
         if (!candidate.member.endsWith(`:${raw}`)) return false;
         const token = candidate.member.slice(0, candidate.member.length - raw.length - 1);

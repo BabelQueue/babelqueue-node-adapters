@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change and no release needed. The `kafka_poison` section is unchanged (92 cases, all pass).
+
 ## [1.7.0] - 2026-12-05
 
 Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape is poison (ADR-0045).

@@ -448,7 +448,7 @@ test("an unsupported bq-schema-version is rejected undecoded: onError, no handle
     assert.equal(consumer.acked.length, 1, "ADR-0037: acknowledged and dropped on the first delivery");
     assert.equal(consumer.nacked.length, 0, "never negatively acknowledged");
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0] as string, /dropped a version-gated/);
+    assert.match(warnings[0] as string, /^BabelQueue: terminal drop, .*reason=dead_letter_disabled meta_id= trace_id= queue=\S*$/);
     assert.equal(errors.length, 1);
     const message = (errors[0].error as Error).message;
     assert.match(message, /unsupported bq-schema-version/);

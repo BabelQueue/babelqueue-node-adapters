@@ -9,6 +9,30 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-09
+
+Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape (`\ud800`) is poison (ADR-0045).
+
+### Changed
+- **A terminal drop with no `deadLetterProducer` is no longer a free-form message (ADR-0044).** The consumer acknowledges
+  and drops an exhausted delivery, an unknown URN that reached `maxAttempts`, a poison body that reached `maxAttempts` and
+  a version-gated body, and now writes exactly one warning through `onWarn` in the shape of the other Node transports:
+  `BabelQueue: terminal drop, no dead-letter producer is configured: reason=exhausted meta_id=... trace_id=...
+  queue=orders attempts=3`. `reason` is `exhausted` (a handler that kept failing, or a poison body that ran out of attempts on the bounded retry path), `unknown_urn`, or
+  `dead_letter_disabled` (a version-gated body, which dead-lettering would have recorded); `meta_id` /
+  `trace_id` are empty when the body is not an envelope and `attempts` is left out when unknown (version gate). A throwing
+  `onWarn` is swallowed and never changes the settlement. The drop itself is unchanged. `TerminalDropReason` is exported.
+  No wire or envelope change (`schema_version` stays 1).
+
+### Fixed
+- **A body that is not valid UTF-8 is poison.** It used to be decoded leniently (each bad byte became U+FFFD), so a corrupt
+  body could turn into an accepted envelope. It is now decoded strictly and takes the poison path; the DLQ record keeps
+  the original bytes (`raw_encoding: "base64"`, ADR-0035).
+
+### Tests
+
+- Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change. The `version_gate_pulsar` and `pulsar_exhaustion` runners follow the 1.13.0 rows (a single `outcome` per row; `outcome_no_writer` is gone).
+
 ## [1.6.0] - 2026-11-11
 
 ### Added

@@ -49,10 +49,19 @@
  * header-less publish is byte-identical. GR-1: the wire envelope body is never touched.
  */
 
-import { BabelQueueError, EnvelopeCodec, SCHEMA_VERSION, UnknownUrnError, annotate, buildPoisonRecord } from "@babelqueue/core";
+import {
+  BabelQueueError,
+  EnvelopeCodec,
+  SCHEMA_VERSION,
+  UnknownUrnError,
+  annotate,
+  buildPoisonRecord,
+  hasLoneSurrogateEscape,
+} from "@babelqueue/core";
 import type { DeadLetterEvent, DeadLetterObserver, Envelope, HeaderCarrier, IncomingEnvelope } from "@babelqueue/core";
 
 import { sanitizeHeaders } from "./headers.js";
+import { hasLoneSurrogateUnit } from "./lone-surrogate-unit.js";
 
 // --- Minimal Service Bus shapes (a structural subset of @azure/service-bus) -----
 
@@ -336,7 +345,13 @@ function bodyBytes(message: AsbReceivedMessage): Uint8Array | undefined {
   if (raw !== undefined) return raw;
   const body = message.body;
   if (body == null) return new Uint8Array(0);
-  if (typeof body === "string") return Buffer.from(body, "utf8");
+  if (typeof body === "string") {
+    // A string holding a lone surrogate code unit has no UTF-8 form: Buffer.from(body) would substitute U+FFFD (lossy).
+    // It can only come from a default receiver parsing a legacy quoted literal, so the wire bytes are that literal again:
+    // JSON.stringify (what the pre-fix SDK sent) writes the unit as an ASCII `\udXXX` escape. The same bytes as the
+    // raw-AMQP path (ADR-0035 wrapper via the core helper; no lone unit inside the record, no splice, no U+FFFD).
+    return Buffer.from(hasLoneSurrogateUnit(body) ? JSON.stringify(body) : body, "utf8");
+  }
   if (body instanceof Uint8Array) return body;
   return undefined;
 }
@@ -345,10 +360,13 @@ function bodyBytes(message: AsbReceivedMessage): Uint8Array | undefined {
  * Migration step for the double-encoded body that releases before this fix published: `@azure/service-bus` JSON-encoded
  * the envelope *string*, so the data section held a quoted JSON string literal (`"{\"job\":...}"`). Only a body that is
  * a quoted JSON string **and** whose content decodes into a valid envelope is opened (once); anything else, a quoted
- * string that is not an envelope included, is returned unchanged and takes the normal (poison) path.
+ * string that is not an envelope included, is returned unchanged and takes the normal (poison) path. A literal holding a
+ * lone surrogate escape is poison too (ADR-0045): it is checked on the outer text, before the unwrap, because an outer
+ * `\ud800` becomes a raw lone code unit in the inner text, where the decoder sees no escape.
  */
 function unwrapLegacyQuotedEnvelope(text: string): string {
   if (!text.startsWith('"')) return text;
+  if (hasLoneSurrogateEscape(text)) return text;
   try {
     const inner: unknown = JSON.parse(text);
     if (typeof inner === "string" && EnvelopeCodec.accepts(EnvelopeCodec.decode(inner))) return inner;
@@ -364,9 +382,26 @@ function unwrapLegacyQuotedEnvelope(text: string): string {
  * already-parsed body. A legacy double-encoded body is opened by {@link unwrapLegacyQuotedEnvelope} on every path.
  */
 function bodyText(message: AsbReceivedMessage): string {
+  // A string body that a default receiver parsed out of a legacy quoted literal can hold a raw lone surrogate code unit
+  // (the literal's own `\ud800` escape, resolved). It has no UTF-8 form: encoding it below would make it U+FFFD and the
+  // body would be delivered (ADR-0045). "" decodes to nothing, so the body is poison.
+  if (typeof message.body === "string" && hasLoneSurrogateUnit(message.body)) return "";
   const bytes = bodyBytes(message);
-  if (bytes !== undefined) return unwrapLegacyQuotedEnvelope(Buffer.from(bytes).toString("utf8"));
+  if (bytes !== undefined) {
+    const text = strictUtf8(bytes);
+    // Not valid UTF-8 (ADR-0045): "" decodes to nothing, so the body is poison; the DLQ record keeps the original bytes.
+    return text === null ? "" : unwrapLegacyQuotedEnvelope(text);
+  }
   return JSON.stringify(message.body) ?? "";
+}
+
+/** Decodes `bytes` as strict UTF-8 (no U+FFFD substitution, BOM kept), or returns `null` when they are not valid UTF-8. */
+function strictUtf8(bytes: Uint8Array): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
 }
 
 /** `orders.dlq` -> `orders`: the queue a DLQ entity belongs to (a name without the suffix is kept). */

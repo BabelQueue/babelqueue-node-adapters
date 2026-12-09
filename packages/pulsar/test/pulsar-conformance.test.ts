@@ -42,7 +42,7 @@ interface ExhaustionCase {
   max_attempts?: number;
   dead_letter: boolean;
   on_unknown_urn?: string;
-  expect: { outcome: "retry" | "dlq" | "drop"; reason?: string; dead_letter_attempts?: number; outcome_no_writer?: string };
+  expect: { outcome: "retry" | "dlq" | "drop"; reason?: string; dead_letter_attempts?: number };
 }
 
 interface GateCase {
@@ -264,7 +264,7 @@ interface VersionGateCase {
   dead_letter: "on" | "off";
   dlq_write?: "ok" | "fails";
   bq_attempts?: string;
-  expect: { outcome: "ack" | "dlq_raw" | "unsettled" | "native"; record?: string; outcome_no_writer?: string };
+  expect: { outcome: "ack" | "dlq_raw" | "unsettled" | "native"; record?: string };
 }
 
 const versionGate = (JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as {
@@ -300,8 +300,8 @@ test("pulsar conformance: version_gate_pulsar settles on the first delivery, und
     }
 
     await results.run("version_gate_pulsar", id, async () => {
-      // `dead_letter: off` means no producer exists in this consumer, so the no-writer outcome applies.
-      const outcome = c.dead_letter === "off" ? (c.expect.outcome_no_writer ?? c.expect.outcome) : c.expect.outcome;
+      // `dead_letter: off` means no producer exists in this consumer, so the row's own outcome applies (no DLQ write is attempted).
+      const outcome = c.expect.outcome;
 
       for (const incoming of versionGate.incoming_bodies) {
         const properties: Record<string, string> = { "bq-schema-version": "2" };
