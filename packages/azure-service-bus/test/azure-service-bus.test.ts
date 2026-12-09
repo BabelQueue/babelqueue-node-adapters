@@ -14,7 +14,7 @@ import {
   type AsbSender,
   type BabelHandlers,
 } from "../src/index.js";
-import { hasLoneSurrogateEscape } from "../src/surrogate.js";
+import { hasLoneSurrogateEscape, hasLoneSurrogateUnit } from "../src/surrogate.js";
 import { publish as otelPublish } from "@babelqueue/core/otel";
 
 import { producerMessageId, recordingTracer } from "../../../test-support/otel.js";
@@ -562,6 +562,48 @@ test("a string body that already holds a raw lone surrogate code unit (a default
   // a well-formed pair as a raw string is still delivered
   const ok = await consumeWithDlq(head + "\ud83d\ude00" + tail);
   assert.equal(ok.handled, 1);
+});
+
+test("a string body with a lone surrogate unit is dead-lettered as the same ADR-0035 wrapper as its byte form (S4), no lone unit, no U+FFFD", async () => {
+  const [head, tail] = noteParts();
+  for (const unit of ["\ud800", "\udc00", "\ud800A"]) {
+    const body = head + unit + tail;
+    const { handled, log, dlq } = await consumeWithDlq(body);
+    assert.equal(handled, 0, JSON.stringify(unit));
+    assert.deepEqual(log, ["send", "complete"], JSON.stringify(unit));
+    const wire = Buffer.from(dlq.sent[0]!.body as Uint8Array);
+    assert.ok(!wire.includes(Buffer.from([0xef, 0xbf, 0xbd])), `${JSON.stringify(unit)}: no U+FFFD bytes`);
+    const record = JSON.parse(wire.toString("utf8")) as Record<string, unknown> & { raw: string; dead_letter: { reason: string } };
+    assert.deepEqual(Object.keys(record).sort(), ["dead_letter", "raw"], `${JSON.stringify(unit)}: wrapper, not a splice`);
+    assert.equal(record.dead_letter.reason, "poison");
+    // the record is portable: valid UTF-8, no lone surrogate unit in the decoded raw, and the ASCII escape text only
+    assert.equal(hasLoneSurrogateUnit(record.raw), false, `${JSON.stringify(unit)}: raw holds no lone unit`);
+    assert.ok(!hasLoneSurrogateUnit(wire.toString("utf8")), `${JSON.stringify(unit)}: the wire text holds no lone unit`);
+    // identical to the record the byte path (S4: the legacy quoted literal as raw AMQP bytes) writes
+    const literal = JSON.stringify(body);
+    const viaBytes = await consumeWithDlq(Buffer.from(literal, "utf8"));
+    const byteRecord = JSON.parse(wireText(viaBytes.dlq.sent[0]!.body)) as { raw: string };
+    assert.equal(record.raw, byteRecord.raw, `${JSON.stringify(unit)}: same raw as the byte path`);
+    assert.equal(record.raw, literal, `${JSON.stringify(unit)}: raw is the wire literal`);
+  }
+});
+
+test("gate: an unsupported bq-schema-version on a string body with a lone surrogate unit is written losslessly on the first delivery", async () => {
+  const [head, tail] = noteParts();
+  const body = head + "\ud800" + tail;
+  const log: string[] = [];
+  const dlq = new DlqSender(log);
+  const errors: unknown[] = [];
+  await new AsbConsumer(
+    loggingReceiver({ body, deliveryCount: 1, applicationProperties: { "bq-schema-version": "2" } }, log),
+    {},
+    { deadLetterSender: dlq, onError: (e) => { errors.push(e); } },
+  ).poll();
+  assert.deepEqual(log, ["send", "complete"], "settled on the first delivery, never abandoned");
+  assert.ok(!errors.some((e) => /exact bytes are unknown/.test(String((e as Error).message))), "no UNKNOWN_BODY_BYTES");
+  const wire = Buffer.from(dlq.sent[0]!.body as Uint8Array);
+  assert.ok(!wire.includes(Buffer.from([0xef, 0xbf, 0xbd])), "no U+FFFD bytes");
+  assert.equal(wire.toString("utf8"), JSON.stringify(body));
 });
 
 test("hasLoneSurrogateEscape agrees with the core decoder (drift guard for the local copy)", () => {

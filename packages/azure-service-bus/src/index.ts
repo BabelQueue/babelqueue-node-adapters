@@ -337,7 +337,13 @@ function bodyBytes(message: AsbReceivedMessage): Uint8Array | undefined {
   if (raw !== undefined) return raw;
   const body = message.body;
   if (body == null) return new Uint8Array(0);
-  if (typeof body === "string") return Buffer.from(body, "utf8");
+  if (typeof body === "string") {
+    // A string holding a lone surrogate code unit has no UTF-8 form: Buffer.from(body) would substitute U+FFFD (lossy).
+    // It can only come from a default receiver parsing a legacy quoted literal, so the wire bytes are that literal again:
+    // JSON.stringify (what the pre-fix SDK sent) writes the unit as an ASCII `\udXXX` escape. The same bytes as the
+    // raw-AMQP path (ADR-0035 wrapper via the core helper; no lone unit inside the record, no splice, no U+FFFD).
+    return Buffer.from(hasLoneSurrogateUnit(body) ? JSON.stringify(body) : body, "utf8");
+  }
   if (body instanceof Uint8Array) return body;
   return undefined;
 }
