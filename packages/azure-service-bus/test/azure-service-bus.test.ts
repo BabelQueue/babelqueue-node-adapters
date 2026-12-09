@@ -14,7 +14,7 @@ import {
   type AsbSender,
   type BabelHandlers,
 } from "../src/index.js";
-import { hasLoneSurrogateEscape, hasLoneSurrogateUnit } from "../src/surrogate.js";
+import { hasLoneSurrogateUnit } from "../src/lone-surrogate-unit.js";
 import { publish as otelPublish } from "@babelqueue/core/otel";
 
 import { producerMessageId, recordingTracer } from "../../../test-support/otel.js";
@@ -604,16 +604,6 @@ test("gate: an unsupported bq-schema-version on a string body with a lone surrog
   const wire = Buffer.from(dlq.sent[0]!.body as Uint8Array);
   assert.ok(!wire.includes(Buffer.from([0xef, 0xbf, 0xbd])), "no U+FFFD bytes");
   assert.equal(wire.toString("utf8"), JSON.stringify(body));
-});
-
-test("hasLoneSurrogateEscape agrees with the core decoder (drift guard for the local copy)", () => {
-  const [head, tail] = noteParts();
-  const samples = ["\\ud800", "\\udc00", "\\ud800\\u0041", "\\uD800", "\\ud83d\\ude00", "\\uD83D\\uDE00", "\\\\ud800", "\\u00e9", "plain"];
-  for (const sample of samples) {
-    const text = head + sample + tail;
-    const decoded = EnvelopeCodec.accepts(EnvelopeCodec.decode(text));
-    assert.equal(hasLoneSurrogateEscape(text), !decoded, sample);
-  }
 });
 
 test("a legacy quoted body with a valid surrogate pair is still opened", async () => {

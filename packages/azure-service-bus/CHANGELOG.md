@@ -9,11 +9,9 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
-Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change and no release needed. The `version_gate_asb` runner follows the 1.13.0 rows (a single `outcome` per row; `outcome_no_writer` is gone).
-
 ## [1.6.0] - 2026-12-09
 
-Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape (`\ud800`) is poison (ADR-0045).
+Requires `@babelqueue/core` ^1.17.0 (was ^1.14.0), so a body with a lone surrogate escape (`\ud800`) is poison (ADR-0045); the legacy-quoted unwrap uses core's exported `hasLoneSurrogateEscape` (no local copy).
 
 ### Fixed
 - **A body that is not valid UTF-8 is poison.** It used to be decoded leniently (each bad byte became U+FFFD), so a corrupt
@@ -24,6 +22,10 @@ Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surroga
   become a raw lone code unit of the inner text, which the decoder cannot see, and the body would be delivered. A string
   body that already holds a raw lone surrogate code unit (what a default receiver hands over after parsing such a literal)
   is poison as well, instead of being encoded to U+FFFD and delivered.
+
+### Tests
+
+- Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change. The `version_gate_asb` runner follows the 1.13.0 rows (a single `outcome` per row; `outcome_no_writer` is gone).
 
 ## [1.5.0] - 2026-11-11
 

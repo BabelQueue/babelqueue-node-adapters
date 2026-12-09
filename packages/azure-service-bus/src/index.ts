@@ -49,11 +49,19 @@
  * header-less publish is byte-identical. GR-1: the wire envelope body is never touched.
  */
 
-import { BabelQueueError, EnvelopeCodec, SCHEMA_VERSION, UnknownUrnError, annotate, buildPoisonRecord } from "@babelqueue/core";
+import {
+  BabelQueueError,
+  EnvelopeCodec,
+  SCHEMA_VERSION,
+  UnknownUrnError,
+  annotate,
+  buildPoisonRecord,
+  hasLoneSurrogateEscape,
+} from "@babelqueue/core";
 import type { DeadLetterEvent, DeadLetterObserver, Envelope, HeaderCarrier, IncomingEnvelope } from "@babelqueue/core";
 
 import { sanitizeHeaders } from "./headers.js";
-import { hasLoneSurrogateEscape, hasLoneSurrogateUnit } from "./surrogate.js";
+import { hasLoneSurrogateUnit } from "./lone-surrogate-unit.js";
 
 // --- Minimal Service Bus shapes (a structural subset of @azure/service-bus) -----
 
