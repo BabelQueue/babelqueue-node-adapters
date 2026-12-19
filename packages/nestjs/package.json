@@ -58,7 +58,7 @@
   },
   "devDependencies": {
     "@nestjs/common": "^11.2.14",
-    "bullmq": "^5.81.5",
+    "bullmq": "^5.81.6",
     "reflect-metadata": "^0.2.2"
   },
   "publishConfig": {
