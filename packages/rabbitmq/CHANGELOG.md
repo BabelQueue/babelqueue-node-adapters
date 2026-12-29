@@ -9,7 +9,14 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
-Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change and no release needed.
+## [1.5.1] - 2026-12-29
+
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
+### Changed
+
+- Metadata only: the package description, keywords and the README introduction use the canonical BabelQueue wording.
+- Vendored conformance suite is now v1.13.0 (was 1.8.0); tests only, no source change.
 
 ## [1.5.0] - 2026-12-05
 

@@ -1,5 +1,7 @@
 # @babelqueue/artemis
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 Apache ActiveMQ Artemis adapter for [BabelQueue](https://babelqueue.com) — a canonical-envelope
 **publisher** and a URN-routed **AMQP 1.0** consumer over [rhea](https://github.com/amqp/rhea),
 so an Artemis-based Node service speaks the same wire contract (envelope shape, URN identity,

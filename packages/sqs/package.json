@@ -1,14 +1,22 @@
 {
   "name": "@babelqueue/sqs",
-  "version": "1.7.0",
-  "description": "Amazon SQS adapter for BabelQueue — canonical-envelope publisher and a URN-routed consumer.",
+  "version": "1.7.1",
+  "description": "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Amazon SQS transport for Node.js.",
   "keywords": [
     "babelqueue",
-    "sqs",
-    "aws",
     "queue",
+    "message-queue",
     "polyglot",
-    "messaging"
+    "cross-language",
+    "interoperability",
+    "message-envelope",
+    "json",
+    "messaging",
+    "microservices",
+    "nodejs",
+    "amazon-sqs",
+    "sqs",
+    "aws"
   ],
   "homepage": "https://babelqueue.com",
   "bugs": {

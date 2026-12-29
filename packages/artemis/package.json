@@ -1,17 +1,25 @@
 {
   "name": "@babelqueue/artemis",
-  "version": "1.6.0",
-  "description": "Apache ActiveMQ Artemis adapter for BabelQueue — canonical-envelope publisher and a URN-routed AMQP 1.0 consumer (accept/release settlement, native scheduled delivery, cross-language DLQ) over rhea.",
+  "version": "1.6.1",
+  "description": "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Apache ActiveMQ Artemis transport for Node.js.",
   "keywords": [
     "babelqueue",
+    "queue",
+    "message-queue",
+    "polyglot",
+    "cross-language",
+    "interoperability",
+    "message-envelope",
+    "json",
+    "messaging",
+    "microservices",
+    "nodejs",
+    "activemq-artemis",
     "artemis",
     "activemq",
     "amqp",
     "rhea",
-    "jms",
-    "queue",
-    "polyglot",
-    "messaging"
+    "jms"
   ],
   "homepage": "https://babelqueue.com",
   "bugs": {

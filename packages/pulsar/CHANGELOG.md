@@ -9,6 +9,14 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-29
+
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
+### Changed
+
+- Metadata only: the package description, keywords and the README introduction use the canonical BabelQueue wording.
+
 ## [1.7.0] - 2026-12-09
 
 Requires `@babelqueue/core` ^1.16.0 (was ^1.14.0), so a body with a lone surrogate escape (`\ud800`) is poison (ADR-0045).
