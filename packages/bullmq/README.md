@@ -2,6 +2,8 @@
 
 [![npm](https://img.shields.io/npm/v/@babelqueue/bullmq.svg)](https://www.npmjs.com/package/@babelqueue/bullmq)
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 > **Polyglot Queues, Simplified.** A [BullMQ](https://docs.bullmq.io) adapter for
 > BabelQueue: your BullMQ jobs carry the canonical BabelQueue envelope and are
 > routed by URN — the same contract the PHP/Laravel, Python, Go, Java and .NET SDKs

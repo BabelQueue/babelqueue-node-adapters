@@ -2,6 +2,8 @@
 
 [![npm](https://img.shields.io/npm/v/@babelqueue/nestjs.svg)](https://www.npmjs.com/package/@babelqueue/nestjs)
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 > **Polyglot Queues, Simplified.** A NestJS adapter for BabelQueue: an injectable
 > publisher (over BullMQ) that emits the canonical BabelQueue envelope, so NestJS
 > services interoperate with the PHP/Laravel, Python, Go, Java and .NET SDKs.

@@ -1,14 +1,21 @@
 {
   "name": "@babelqueue/redis",
-  "version": "1.9.1",
-  "description": "Redis adapter for BabelQueue — a canonical-envelope publisher and a URN-routed consumer over the §1 reliable-queue pattern — the legacy `:processing` list (default, deadline-recovered) or the Laravel-compatible zset layout (delays, `retry_after` recovery) — on ioredis.",
+  "version": "1.9.2",
+  "description": "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Redis transport for Node.js.",
   "keywords": [
     "babelqueue",
-    "redis",
-    "ioredis",
     "queue",
+    "message-queue",
     "polyglot",
-    "messaging"
+    "cross-language",
+    "interoperability",
+    "message-envelope",
+    "json",
+    "messaging",
+    "microservices",
+    "nodejs",
+    "redis",
+    "ioredis"
   ],
   "homepage": "https://babelqueue.com",
   "bugs": {

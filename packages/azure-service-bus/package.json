@@ -1,15 +1,23 @@
 {
   "name": "@babelqueue/azure-service-bus",
-  "version": "1.6.0",
-  "description": "Azure Service Bus adapter for BabelQueue — canonical-envelope publisher and a URN-routed consumer.",
+  "version": "1.6.1",
+  "description": "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Azure Service Bus transport for Node.js.",
   "keywords": [
     "babelqueue",
+    "queue",
+    "message-queue",
+    "polyglot",
+    "cross-language",
+    "interoperability",
+    "message-envelope",
+    "json",
+    "messaging",
+    "microservices",
+    "nodejs",
+    "azure-service-bus",
     "azure",
     "servicebus",
-    "asb",
-    "queue",
-    "polyglot",
-    "messaging"
+    "asb"
   ],
   "homepage": "https://babelqueue.com",
   "bugs": {

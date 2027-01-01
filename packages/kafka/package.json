@@ -1,15 +1,22 @@
 {
   "name": "@babelqueue/kafka",
-  "version": "1.7.0",
-  "description": "Apache Kafka adapter for BabelQueue — canonical-envelope publisher and a URN-routed, process-then-commit consumer (SDK-owned retry topics + DLQ).",
+  "version": "1.7.1",
+  "description": "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Apache Kafka transport for Node.js.",
   "keywords": [
     "babelqueue",
-    "kafka",
-    "apache-kafka",
-    "kafkajs",
     "queue",
+    "message-queue",
     "polyglot",
-    "messaging"
+    "cross-language",
+    "interoperability",
+    "message-envelope",
+    "json",
+    "messaging",
+    "microservices",
+    "nodejs",
+    "apache-kafka",
+    "kafka",
+    "kafkajs"
   ],
   "homepage": "https://babelqueue.com",
   "bugs": {

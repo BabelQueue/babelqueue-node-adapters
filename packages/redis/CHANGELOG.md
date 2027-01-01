@@ -9,6 +9,14 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-12-29
+
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
+### Changed
+
+- Metadata only: the package description, keywords and the README introduction use the canonical BabelQueue wording.
+
 ## [1.9.1] - 2026-12-09
 
 ### Fixed

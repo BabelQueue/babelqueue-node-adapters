@@ -1,15 +1,22 @@
 {
   "name": "@babelqueue/rabbitmq",
-  "version": "1.5.0",
-  "description": "RabbitMQ adapter for BabelQueue — a canonical-envelope publisher and a URN-routed consumer with the §2 AMQP 0-9-1 property projection (type/correlation_id/message_id + x- headers) over amqplib.",
+  "version": "1.5.1",
+  "description": "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — RabbitMQ transport for Node.js.",
   "keywords": [
     "babelqueue",
+    "queue",
+    "message-queue",
+    "polyglot",
+    "cross-language",
+    "interoperability",
+    "message-envelope",
+    "json",
+    "messaging",
+    "microservices",
+    "nodejs",
     "rabbitmq",
     "amqp",
-    "amqplib",
-    "queue",
-    "polyglot",
-    "messaging"
+    "amqplib"
   ],
   "homepage": "https://babelqueue.com",
   "bugs": {

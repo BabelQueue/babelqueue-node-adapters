@@ -1,14 +1,21 @@
 {
   "name": "@babelqueue/pulsar",
-  "version": "1.7.0",
-  "description": "Apache Pulsar adapter for BabelQueue — canonical-envelope publisher and a URN-routed consumer.",
+  "version": "1.7.1",
+  "description": "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Apache Pulsar transport for Node.js.",
   "keywords": [
     "babelqueue",
-    "pulsar",
-    "apache-pulsar",
     "queue",
+    "message-queue",
     "polyglot",
-    "messaging"
+    "cross-language",
+    "interoperability",
+    "message-envelope",
+    "json",
+    "messaging",
+    "microservices",
+    "nodejs",
+    "apache-pulsar",
+    "pulsar"
   ],
   "homepage": "https://babelqueue.com",
   "bugs": {

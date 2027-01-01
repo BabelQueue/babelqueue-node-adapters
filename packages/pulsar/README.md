@@ -1,5 +1,7 @@
 # @babelqueue/pulsar
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 Apache Pulsar adapter for [BabelQueue](https://babelqueue.com) — a canonical-envelope
 **publisher** and a URN-routed **consumer** over `pulsar-client`, on `@babelqueue/core`.
 Implements
