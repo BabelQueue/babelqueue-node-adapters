@@ -65,7 +65,7 @@
     "bullmq": "^5.0.0"
   },
   "devDependencies": {
-    "@nestjs/common": "^11.2.15",
+    "@nestjs/common": "^11.2.16",
     "bullmq": "^5.81.6",
     "reflect-metadata": "^0.2.2"
   },
